@@ -1,3 +1,4 @@
+import 'widgets/vinyl_artwork.dart';
 import 'widgets/m3e_modal_helpers.dart';
 import 'dart:async';
 import 'dart:io';
@@ -118,7 +119,6 @@ class NowPlayingScreen extends StatefulWidget {
 class _NowPlayingScreenState extends State<NowPlayingScreen>
     with TickerProviderStateMixin {
   late bool _isAnalyzerEnabled;
-  late final AnimationController _rotationController;
   late final PageController _pageController;
 
   // ── High-Refresh-Rate (60-120Hz) Smooth Playhead Interpolator ─────────────
@@ -195,39 +195,10 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   StreamTelemetry _streamTelemetry = const StreamTelemetry();
   int _lastKnownTrackIndex = -1;
   bool _queueMounted = false;
-  Size? _albumArtNaturalSize;
-  Uint8List? _lastMeasuredArt;
-
-  Future<void> _updateAlbumArtSize(Uint8List? bytes) async {
-    if (identical(bytes, _lastMeasuredArt)) return;
-    _lastMeasuredArt = bytes;
-    if (bytes == null || bytes.isEmpty) {
-      if (mounted && _albumArtNaturalSize != null) {
-        setState(() => _albumArtNaturalSize = null);
-      }
-      return;
-    }
-    try {
-      final buffer = await ImmutableBuffer.fromUint8List(bytes);
-      final descriptor = await ImageDescriptor.encoded(buffer);
-      final size =
-          Size(descriptor.width.toDouble(), descriptor.height.toDouble());
-      descriptor.dispose();
-      buffer.dispose();
-      if (mounted && identical(widget.albumArt, bytes)) {
-        setState(() => _albumArtNaturalSize = size);
-      }
-    } catch (_) {
-      if (mounted && identical(widget.albumArt, bytes)) {
-        setState(() => _albumArtNaturalSize = null);
-      }
-    }
-  }
 
   @override
   void initState() {
     super.initState();
-    _updateAlbumArtSize(widget.albumArt);
     _showLyrics = PreferencesStore.instance
         .getBool('now_playing_show_lyrics', defaultValue: false)!;
     _showLyricsOverlayOnAlbumArt = PreferencesStore.instance
@@ -292,11 +263,6 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
 
     _setupAnalyzer(_isAnalyzerEnabled);
     _initHardwareSpecs();
-
-    _rotationController = AnimationController(
-      vsync: this,
-      duration: const Duration(seconds: 20),
-    );
 
     _smoothStopwatch.start();
     _smoothPositionTicker = createTicker(_onSmoothPositionTick);
@@ -442,17 +408,6 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
 
   void _onStatusChanged() {
     final status = widget.statusNotifier.value;
-    final hasArt = widget.albumArt != null && widget.albumArt!.isNotEmpty;
-    if (status.isPlaying && !hasArt) {
-      if (!_rotationController.isAnimating) {
-        _rotationController.repeat();
-      }
-    } else {
-      if (_rotationController.isAnimating) {
-        _rotationController.stop();
-      }
-    }
-
     final enginePosMs = status.positionSeconds * 1000.0;
     if (!_isDragging && _pendingSeekMs == null) {
       if (status.isPlaying) {
@@ -537,9 +492,6 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   @override
   void didUpdateWidget(covariant NowPlayingScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
-    if (!identical(oldWidget.albumArt, widget.albumArt)) {
-      _updateAlbumArtSize(widget.albumArt);
-    }
     if (oldWidget.analyzerEnabled != widget.analyzerEnabled) {
       _isAnalyzerEnabled = widget.analyzerEnabled;
       _setupAnalyzer(_isAnalyzerEnabled);
@@ -602,7 +554,6 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     _bufferingSub?.cancel();
     _telemetrySub?.cancel();
     _analyzerValuesNotifier.dispose();
-    _rotationController.dispose();
     _pageController.removeListener(_handlePageScroll);
     _pageController.dispose();
     widget.player.setAbRepeat(enabled: false, startSeconds: 0, endSeconds: 0);
@@ -1581,21 +1532,21 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   }
 
   Widget _buildAlbumArtContainer({
+    required Widget fallback,
     required bool isDesktop,
     required Shapes albumArtShape,
     required bool useM3EShape,
     required Color surfaceColor,
     required Color primaryColor,
   }) {
-    final hasArt = widget.albumArt != null && widget.albumArt!.isNotEmpty;
-    final isOnlineOrCached = widget.sourceType == 'online' ||
-        (widget.videoId != null &&
-            widget.videoId!.isNotEmpty &&
-            CachedStreamService.instance.getCachedItem(widget.videoId!) != null);
-    final isShortArt = !isOnlineOrCached &&
-        _albumArtNaturalSize != null &&
-        (_albumArtNaturalSize!.width < 260 ||
-            _albumArtNaturalSize!.height < 260);
+    final image = Image.memory(
+      widget.albumArt!,
+      width: double.infinity,
+      height: double.infinity,
+      fit: BoxFit.cover,
+      filterQuality: FilterQuality.high,
+      errorBuilder: (_, __, ___) => fallback,
+    );
     final borderRadius = BorderRadius.circular(isDesktop ? 32.0 : 24.0);
 
     if (!useM3EShape) {
@@ -1619,21 +1570,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
           ],
         ),
         clipBehavior: Clip.antiAlias,
-        child: (hasArt && !isShortArt)
-            ? Image.memory(
-                widget.albumArt!,
-                width: double.infinity,
-                height: double.infinity,
-                fit: BoxFit.cover,
-                filterQuality: FilterQuality.high,
-              )
-            : Image.asset(
-                'assets/icon/cover.jpg',
-                width: double.infinity,
-                height: double.infinity,
-                fit: BoxFit.cover,
-                filterQuality: FilterQuality.high,
-              ),
+        child: image,
       );
     }
 
@@ -1655,57 +1592,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
             offset: const Offset(0, 12),
           ),
       ],
-      child: (hasArt && !isShortArt)
-          ? (isDesktop
-              ? RepaintBoundary(
-                  child: M3EContainer(
-                    albumArtShape,
-                    clipBehavior: Clip.antiAlias,
-                    child: Image.memory(
-                      widget.albumArt!,
-                      width: double.infinity,
-                      height: double.infinity,
-                      fit: BoxFit.cover,
-                      filterQuality: FilterQuality.high,
-                    ),
-                  ),
-                )
-              : M3EContainer(
-                  albumArtShape,
-                  clipBehavior: Clip.antiAlias,
-                  child: Image.memory(
-                    widget.albumArt!,
-                    width: double.infinity,
-                    height: double.infinity,
-                    fit: BoxFit.cover,
-                    filterQuality: FilterQuality.high,
-                  ),
-                ))
-          : (isDesktop
-              ? RepaintBoundary(
-                  child: M3EContainer(
-                    albumArtShape,
-                    clipBehavior: Clip.antiAlias,
-                    child: Image.asset(
-                      'assets/icon/cover.jpg',
-                      width: double.infinity,
-                      height: double.infinity,
-                      fit: BoxFit.cover,
-                      filterQuality: FilterQuality.high,
-                    ),
-                  ),
-                )
-              : M3EContainer(
-                  albumArtShape,
-                  clipBehavior: Clip.antiAlias,
-                  child: Image.asset(
-                    'assets/icon/cover.jpg',
-                    width: double.infinity,
-                    height: double.infinity,
-                    fit: BoxFit.cover,
-                    filterQuality: FilterQuality.high,
-                  ),
-                )),
+      child: image,
     );
   }
 
@@ -2479,17 +2366,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     return ValueListenableBuilder<PlayerStatus>(
       valueListenable: widget.statusNotifier,
       builder: (context, status, _) {
-        final hasArt = widget.albumArt != null && widget.albumArt!.isNotEmpty;
-        if (status.isPlaying && !hasArt) {
-          if (!_rotationController.isAnimating) {
-            _rotationController.repeat();
-          }
-        } else {
-          if (_rotationController.isAnimating) {
-            _rotationController.stop();
-          }
-        }
-
+        final hasArt = widget.albumArt?.isNotEmpty ?? false;
         final overrideSecs = widget.durationOverride;
         final baseDurationSecs = (overrideSecs != null && overrideSecs > 0)
             ? overrideSecs.toDouble()
@@ -2541,6 +2418,12 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
         final Color surfaceColor = appTheme.elevatedSurface;
         final Color secondaryColor = appTheme.secondaryAccent;
         final Color tintColor = appTheme.surfaceTint;
+        final vinyl = VinylArtwork(
+          playing: status.isPlaying,
+          primary: primaryColor,
+          secondary: secondaryColor,
+          surface: surfaceColor,
+        );
         const Color textLight = Colors.white;
 
         return Theme(
@@ -2561,8 +2444,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                 // Immersive Dynamic Background Layer (Optimized GPU-friendly blurred background)
                 Positioned.fill(
                   child: RepaintBoundary(
-                    child: (widget.albumArt != null &&
-                            widget.albumArt!.isNotEmpty)
+                    child: hasArt
                         ? Stack(
                             fit: StackFit.expand,
                             children: [
@@ -2572,6 +2454,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                                 child: Image.memory(
                                   widget.albumArt!,
                                   fit: BoxFit.cover,
+                                  errorBuilder: (_, __, ___) => const SizedBox.shrink(),
                                   cacheWidth: 96,
                                   cacheHeight: 96,
                                   filterQuality: FilterQuality.low,
@@ -2740,8 +2623,10 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                                                 // Album Art Image wrapped in RepaintBoundary
                                                 Positioned.fill(
                                                   child: RepaintBoundary(
-                                                    child:
-                                                        _buildAlbumArtContainer(
+                                                    child: !hasArt
+                                                        ? vinyl
+                                                        : _buildAlbumArtContainer(
+                                                      fallback: vinyl,
                                                       isDesktop: true,
                                                       albumArtShape:
                                                           albumArtShape,
@@ -3407,16 +3292,6 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                       } else {
                         // Mobile Layout (< 800px)
                         final topPadding = MediaQuery.paddingOf(context).top;
-                        final isOnlineOrCached = widget.sourceType == 'online' ||
-                            (widget.videoId != null &&
-                                widget.videoId!.isNotEmpty &&
-                                CachedStreamService.instance
-                                        .getCachedItem(widget.videoId!) !=
-                                    null);
-                        final isSmallOrShortArt = !isOnlineOrCached &&
-                            _albumArtNaturalSize != null &&
-                            (_albumArtNaturalSize!.width < 260 ||
-                                _albumArtNaturalSize!.height < 260);
                         content = Column(
                           children: [
                             // Full-bleed half-screen blended cover art hero
@@ -3424,22 +3299,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                               child: Stack(
                                 fit: StackFit.expand,
                                 children: [
-                                  // Artwork or centered rotating default, feathered into background
-                                  ShaderMask(
-                                    shaderCallback: (bounds) =>
-                                        const LinearGradient(
-                                      begin: Alignment.topCenter,
-                                      end: Alignment.bottomCenter,
-                                      colors: [
-                                        Colors.white,
-                                        Colors.white,
-                                        Color(0x66FFFFFF),
-                                        Colors.transparent,
-                                      ],
-                                      stops: [0.0, 0.52, 0.82, 1.0],
-                                    ).createShader(bounds),
-                                    blendMode: BlendMode.dstIn,
-                                    child: RepaintBoundary(
+                                  RepaintBoundary(
                                       child: AnimatedSwitcher(
                                       duration:
                                           const Duration(milliseconds: 350),
@@ -3467,7 +3327,36 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                                       },
                                       child: SizedBox.expand(
                                         key: ValueKey(status.currentIndex),
-                                        child: useM3EShape
+                                        child: !hasArt
+                                            ? LayoutBuilder(
+                                                builder: (_, bounds) {
+                                                  final inset = math.min(
+                                                    76.0,
+                                                    math.max(0.0, bounds.maxHeight - topPadding) * .22,
+                                                  );
+                                                  return Padding(
+                                                    padding: EdgeInsets.fromLTRB(
+                                                      20, topPadding + inset, 20, inset,
+                                                    ),
+                                                    child: vinyl,
+                                                  );
+                                                },
+                                              )
+                                            : ShaderMask(
+                                                shaderCallback: (bounds) =>
+                                                    const LinearGradient(
+                                                  begin: Alignment.topCenter,
+                                                  end: Alignment.bottomCenter,
+                                                  colors: [
+                                                    Colors.white,
+                                                    Colors.white,
+                                                    Color(0x66FFFFFF),
+                                                    Colors.transparent,
+                                                  ],
+                                                  stops: [0, .52, .82, 1],
+                                                ).createShader(bounds),
+                                                blendMode: BlendMode.dstIn,
+                                                child: useM3EShape
                                             ? Padding(
                                                 padding: EdgeInsets.only(
                                                   top: topPadding + 80,
@@ -3479,6 +3368,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                                                   child: AspectRatio(
                                                     aspectRatio: 1.0,
                                                     child: _buildAlbumArtContainer(
+                                                      fallback: vinyl,
                                                       isDesktop: false,
                                                       albumArtShape:
                                                           albumArtShape,
@@ -3491,27 +3381,17 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                                                   ),
                                                 ),
                                               )
-                                            : ((hasArt && !isSmallOrShortArt)
-                                                ? Image.memory(
+                                            : Image.memory(
                                                     widget.albumArt!,
                                                     width: double.infinity,
                                                     height: double.infinity,
                                                     fit: BoxFit.cover,
                                                     alignment: Alignment.center,
-                                                    filterQuality:
-                                                        FilterQuality.high,
-                                                  )
-                                                : Image.asset(
-                                                    'assets/icon/cover.jpg',
-                                                    width: double.infinity,
-                                                    height: double.infinity,
-                                                    fit: BoxFit.cover,
-                                                    alignment: Alignment.center,
-                                                    filterQuality:
-                                                        FilterQuality.high,
-                                                  )),
+                                                    filterQuality: FilterQuality.high,
+                                                    errorBuilder: (_, __, ___) => vinyl,
+                                                  ),
+                                              ),
                                       ),
-                                    ),
                                     ),
                                   ),
 

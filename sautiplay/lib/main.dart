@@ -10,6 +10,7 @@ import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'database/app_database.dart';
+import 'models/track_metadata.dart';
 import 'database/migration_helper.dart';
 import 'database/preferences_store.dart';
 import 'package:showcaseview/showcaseview.dart';
@@ -305,22 +306,6 @@ enum EqScreenMode {
 
   const EqScreenMode(this.label);
   final String label;
-}
-
-class TrackMetadata {
-  final String artist;
-  final Uint8List? albumArt;
-  final double? replayGainTrack;
-  final double? replayGainAlbum;
-  final String? artistId;
-  final String? title;
-  final String? album;
-  const TrackMetadata(this.artist, this.albumArt,
-      {this.replayGainTrack,
-      this.replayGainAlbum,
-      this.artistId,
-      this.title,
-      this.album});
 }
 
 class PlayerShell extends StatefulWidget {
@@ -2001,6 +1986,7 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
     String? album;
     String? artistId;
     Uint8List? albumArt;
+    Uint8List? folderArtwork;
     double? rgTrack = source.replayGainTrackDb;
     double? rgAlbum = source.replayGainAlbumDb;
     bool isOnlineTrackWithThumbnail = false;
@@ -2133,7 +2119,7 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
                         lowerPath.endsWith('.jpeg') ||
                         lowerPath.endsWith('.png') ||
                         lowerPath.endsWith('.webp')) {
-                      albumArt = await f.readAsBytes();
+                      folderArtwork = await f.readAsBytes();
                       if (!mounted || reqId != _metadataRequestId || _lastMetadataSource != source) {
                         return;
                       }
@@ -2161,6 +2147,7 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
     }
     _isArtworkFetchPending = false;
     _metadata.value = TrackMetadata(artist, albumArt,
+        folderArtwork: folderArtwork,
         replayGainTrack: rgTrack,
         replayGainAlbum: rgAlbum,
         artistId: artistId,
@@ -3983,7 +3970,7 @@ void _showNowPlayingScreen() {
             return NowPlayingScreen(
               statusNotifier: _status,
               player: _player,
-              albumArt: meta.albumArt,
+              albumArt: meta.trackArtwork,
               artist: meta.artist,
               artistId: currentArtistId ?? meta.artistId,
               getArtist: (index) {
