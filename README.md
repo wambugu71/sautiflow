@@ -32,7 +32,7 @@ Add the dependency to `pubspec.yaml`:
 
 ```yaml
 dependencies:
-  sautiflow: ^1.2.0
+  sautiflow: ^1.3.0
 ```
 
 Initialize the player and start playback:

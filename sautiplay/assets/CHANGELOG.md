@@ -1,3 +1,10 @@
+## v1.3.0 — 2026-12-26
+- Direct NewPipeExtractor v0.27.1 (Android): Replaced yt_extractor with a native Kotlin bridge and OkHttp downloader, complete with R8 keep rules and multi-site URL support (YouTube, SoundCloud, Bandcamp, PeerTube, media.ccc.de)
+- Resilient Streaming Resolver: Moved stream extraction to a persistent worker isolate with cooperative cancellation, per-engine circuit breakers, hedged SaveTube fallback, retry handling, and negative caching
+- FFmpeg & Offline Cache Improvements: Better static media reconnection and probing in FFmpeg, pooled download client, and smarter cached-stream fallback routing
+- Vinyl Artwork & Cover Search: Added a theme-aware vinyl disc when artwork is missing in Now Playing plus online album art search and local cover caching
+- Database & Build Fixes: Idempotent SQLite schema migrations, Windows native-assets install fix, tuned Android Gradle memory settings, and expanded streaming tests
+
 ## v1.2.0 — 2026-11-28
 - Personal SOFA HRTF & 5.1/7.1 Bass Management: Added AES69 personal SOFA HRTF spatialization with 6 bundled headphone HRTF presets (MIT KEMAR, ARI, CIPIC, LISTEN) plus discrete 5.1/7.1 bass management and per-speaker trim/delay calibration
 - Reorderable DSP Signal Chain: Reorder all 26 DSP modules in real time from the new drag-and-drop Signal Chain sheet with full Audio Profile persistence

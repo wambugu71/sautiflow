@@ -97,7 +97,7 @@
           <h3>// ENGINE CARD</h3>
           <ul>
             <li><span>ENGINE</span><b>Sautiflow <a class="ver-link" href="https://docs.sautiflow.us.ci" target="_blank"
-                  rel="noopener" title="Read the Sautiflow docs">v1.2.0</a></b></li>
+                  rel="noopener" title="Read the Sautiflow docs">v1.3.0</a></b></li>
             <li><span>FRAMEWORK</span><b>Flutter / Dart + FFI</b></li>
             <li><span>INTERFACE</span><b>Material 3 Expressive</b></li>
             <li><span>CORE</span><b>C++ · miniaudio</b></li>
@@ -236,8 +236,9 @@
         <article class="feat">
           <h3 class="mono">F/03 — SOURCES &amp; STREAMING</h3>
           <ul>
-            <li>YouTube Music search, streaming &amp; playlist import</li>
-            <li>Hardened FFmpeg n7.1 streaming decoder (256-tap Kaiser <code>swresample</code>, HLS fMP4 seek, Stream Buffer Profiles) with local fallback</li>
+            <li>YouTube Music search, streaming &amp; playlist import with direct Android <code>NewPipeExtractor v0.27.1</code> fallback bridge</li>
+            <li>Worker-isolated stream resolver with cooperative cancellation, per-engine circuit breakers &amp; hedged fallback</li>
+            <li>Hardened FFmpeg n7.1 streaming decoder (256-tap Kaiser <code>swresample</code>, static-media reconnect, HLS fMP4 seek, Stream Buffer Profiles) with local fallback</li>
             <li>DLNA cast-out plus built-in DLNA receiver (MediaRenderer)</li>
             <li>FTP browsing, direct URL streams, disk-cached online playback</li>
             <li>Last.fm scrobbling with persistent sign-in</li>
@@ -247,7 +248,7 @@
           <h3 class="mono">F/04 — LIBRARY &amp; UX</h3>
           <ul>
             <li>High-refresh waveform seek bar (60–120 Hz) with batched point rendering</li>
-            <li>Material 3 Expressive interface with adaptive perceptual album-art theming (cached SQLite palettes) &amp; AutoEQ manager</li>
+            <li>Material 3 Expressive interface with theme-aware vinyl fallback, online album art search, adaptive perceptual theming (cached SQLite palettes) &amp; AutoEQ manager</li>
             <li>Gapless playback, loudness-aware crossfade, A-B repeat loop</li>
             <li>Lyrics view, M3U playlists, dedupe by file-content hash</li>
             <li>Reliable Android foreground media controls &amp; AudioSession focus, desktop system tray, background isolate extraction</li>
