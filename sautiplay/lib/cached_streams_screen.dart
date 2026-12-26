@@ -1854,6 +1854,11 @@ class _CachedStreamsScreenState extends State<CachedStreamsScreen> {
   }
 
   Widget _buildAlbumArt(CachedAlbum album, double size, bool isDesktop) {
+    for (final track in album.tracks) {
+      if (track.artworkFile.existsSync()) {
+        return _buildArtwork(track, size, isDesktop);
+      }
+    }
     if (album.thumbnailUrl != null && album.thumbnailUrl!.isNotEmpty) {
       return SizedBox(
         width: size,
@@ -2762,7 +2767,9 @@ class _CachedStreamsScreenState extends State<CachedStreamsScreen> {
     bool isDesktop, {
     Shapes shape = Shapes.pill,
   }) {
-    if (track.thumbnailUrl != null && track.thumbnailUrl!.isNotEmpty) {
+    final localCover = track.artworkFile;
+    final hasLocal = localCover.existsSync();
+    if (hasLocal || (track.thumbnailUrl?.isNotEmpty ?? false)) {
       return SizedBox(
         width: size == double.infinity ? null : size,
         height: size == double.infinity ? null : size,
@@ -2770,14 +2777,22 @@ class _CachedStreamsScreenState extends State<CachedStreamsScreen> {
           shape,
           color: _bgDark,
           clipBehavior: Clip.antiAlias,
-          child: CachedNetworkImage(
-            imageUrl: track.thumbnailUrl!,
-            fit: BoxFit.cover,
-            memCacheWidth: 160,
-            memCacheHeight: 160,
-            errorWidget: (_, __, ___) =>
-                _buildFallbackArtwork(track, size, shape),
-          ),
+          child: hasLocal
+              ? Image.file(
+                  localCover,
+                  fit: BoxFit.cover,
+                  cacheWidth: 160,
+                  errorBuilder: (_, __, ___) =>
+                      _buildFallbackArtwork(track, size, shape),
+                )
+              : CachedNetworkImage(
+                  imageUrl: track.thumbnailUrl!,
+                  fit: BoxFit.cover,
+                  memCacheWidth: 160,
+                  memCacheHeight: 160,
+                  errorWidget: (_, __, ___) =>
+                      _buildFallbackArtwork(track, size, shape),
+                ),
         ),
       );
     }

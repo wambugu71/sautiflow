@@ -132,6 +132,7 @@ class MainActivity : AudioServiceActivity() {
     // ── Flutter Engine Setup ──────────────────────────────────────────────────
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        NewPipeExtractorBridge.register(flutterEngine.dartExecutor.binaryMessenger)
 
         MethodChannel(
             flutterEngine.dartExecutor.binaryMessenger,

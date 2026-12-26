@@ -188,8 +188,6 @@ class AppThemeData {
       shadow: Colors.black.withValues(alpha: isDark ? 0.4 : 0.1),
       scrim: Colors.black.withValues(alpha: 0.6),
       surfaceTint: surfaceTint,
-      emphasis: primary,
-      onEmphasis: onPrimary,
       info: primary,
       success: isDark ? const Color(0xFF81C784) : const Color(0xFF2E7D32),
       warning: isDark ? const Color(0xFFFFB74D) : const Color(0xFFEF6C00),

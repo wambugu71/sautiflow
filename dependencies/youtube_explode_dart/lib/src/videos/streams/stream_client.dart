@@ -92,12 +92,14 @@ class StreamClient {
     for (final client in clients) {
       _logger.fine(
           'Getting stream manifest for video $videoId with client: ${client.payload['context']['client']['clientName']}');
+      final probeHeaders = _buildProbeHeaders(client);
       try {
         await retry(_httpClient, () async {
           final streams = await _getStreams(
             videoId,
             ytClient: client,
             requireWatchPage: requireWatchPage,
+            probeHeaders: probeHeaders,
           ).toList();
           if (streams.isEmpty) {
             throw VideoUnavailableException(
@@ -105,10 +107,17 @@ class StreamClient {
             );
           }
 
-          final response = await _httpClient.head(streams.first.url);
+          final probeStream = streams.firstWhere(
+            (s) => s is AudioOnlyStreamInfo,
+            orElse: () => streams.first,
+          );
+          final response = await _httpClient.head(
+            probeStream.url,
+            headers: probeHeaders,
+          );
           if (response.statusCode == 403) {
             throw YoutubeExplodeException(
-              'Video $videoId returned 403 (stream: ${streams.first.tag})',
+              'Video $videoId returned 403 (stream: ${probeStream.tag})',
             );
           }
           uniqueStreams.addAll(streams);
@@ -171,18 +180,45 @@ class StreamClient {
   Stream<List<int>> get(StreamInfo streamInfo) =>
       _httpClient.getStream(streamInfo, streamClient: this);
 
+  Map<String, String> _buildProbeHeaders(YoutubeApiClient client) {
+    final result = <String, String>{};
+    final clientMap = client.payload['context']?['client'];
+    if (clientMap is Map) {
+      final ua = clientMap['userAgent'];
+      if (ua is String && ua.isNotEmpty) {
+        result['user-agent'] = ua;
+      }
+      final origin = clientMap['originalUrl'];
+      if (origin is String && origin.isNotEmpty) {
+        result['origin'] = Uri.parse(origin).origin;
+      }
+    }
+    client.headers.forEach((key, value) {
+      if (value != null && key.toLowerCase() != 'content-type') {
+        result[key.toLowerCase()] = value.toString();
+      }
+    });
+    return result;
+  }
+
   Stream<StreamInfo> _getStreams(VideoId videoId,
       {required YoutubeApiClient ytClient,
-      bool requireWatchPage = true}) async* {
+      bool requireWatchPage = true,
+      Map<String, String> probeHeaders = const {}}) async* {
     // Use await for instead of yield* to catch exceptions
-    await for (final stream
-        in _getStream(videoId, ytClient, requireWatchPage: requireWatchPage)) {
+    await for (final stream in _getStream(
+      videoId,
+      ytClient,
+      requireWatchPage: requireWatchPage,
+      probeHeaders: probeHeaders,
+    )) {
       yield stream;
     }
   }
 
   Stream<StreamInfo> _getStream(VideoId videoId, YoutubeApiClient ytClient,
-      {bool requireWatchPage = true}) async* {
+      {bool requireWatchPage = true,
+      Map<String, String> probeHeaders = const {}}) async* {
     WatchPage? watchPage;
     if (requireWatchPage) {
       watchPage = await WatchPage.get(_httpClient, videoId.value);
@@ -207,25 +243,39 @@ class StreamClient {
         reason: playerResponse.videoPlayabilityError ?? '',
       );
     }
-    yield* _parseStreamInfo(playerResponse.streams,
-        watchPage: watchPage, videoId: videoId);
+    yield* _parseStreamInfo(
+      playerResponse.streams,
+      watchPage: watchPage,
+      videoId: videoId,
+      probeHeaders: probeHeaders,
+    );
 
     if (!playerResponse.dashManifestUrl.isNullOrWhiteSpace) {
       final dashManifest =
           await _controller.getDashManifest(playerResponse.dashManifestUrl!);
-      yield* _parseStreamInfo(dashManifest.streams,
-          watchPage: watchPage, videoId: videoId);
+      yield* _parseStreamInfo(
+        dashManifest.streams,
+        watchPage: watchPage,
+        videoId: videoId,
+        probeHeaders: probeHeaders,
+      );
     }
     if (!playerResponse.hlsManifestUrl.isNullOrWhiteSpace) {
       final hlsManifest =
           await _controller.getHlsManifest(playerResponse.hlsManifestUrl!);
-      yield* _parseStreamInfo(hlsManifest.streams,
-          watchPage: watchPage, videoId: videoId);
+      yield* _parseStreamInfo(
+        hlsManifest.streams,
+        watchPage: watchPage,
+        videoId: videoId,
+        probeHeaders: probeHeaders,
+      );
     }
   }
 
   Stream<StreamInfo> _parseStreamInfo(Iterable<StreamInfoProvider> streams,
-      {WatchPage? watchPage, VideoId? videoId}) async* {
+      {WatchPage? watchPage,
+      VideoId? videoId,
+      Map<String, String> probeHeaders = const {}}) async* {
     // First pass: collect all unique challenges
     final nChallenges = <String>{};
     final sigChallenges = <String>{};
@@ -325,7 +375,11 @@ class StreamClient {
       }
 
       final contentLength = stream.contentLength ??
-          (await _httpClient.getContentLength(url, validate: false)) ??
+          (await _httpClient.getContentLength(
+            url,
+            headers: probeHeaders,
+            validate: false,
+          )) ??
           0;
 
       if (contentLength <= 0) {

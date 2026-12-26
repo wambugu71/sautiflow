@@ -46,6 +46,9 @@ class _StreamExtractionTestScreenState
   AudioQualityPreset _qualityPreset = AudioQualityPreset.audiophile;
   bool _preferAac = false;
 
+  bool _isTestingSaveTube = false;
+  StreamResolutionResult? _saveTubeResult;
+  String? _saveTubeError;
   String? _httpStatusLog;
 
   @override
@@ -122,6 +125,8 @@ class _StreamExtractionTestScreenState
       _isResolvingStream = true;
       _manifest = null;
       _selectedStream = null;
+      _saveTubeResult = null;
+      _saveTubeError = null;
       _httpStatusLog = null;
     });
 
@@ -180,6 +185,40 @@ class _StreamExtractionTestScreenState
       }
     } finally {
       client.close();
+    }
+  }
+
+  Future<void> _testSaveTubeFallback(SongDetailed song) async {
+    setState(() {
+      _isTestingSaveTube = true;
+      _saveTubeError = null;
+      _saveTubeResult = null;
+    });
+    try {
+      final res = await StreamingService.resolveStreamDetailed(
+        song.videoId,
+        quality: _qualityPreset,
+        preferAac: _preferAac,
+        forceFallback: true,
+        interactive: true,
+      );
+      if (!mounted) return;
+      setState(() {
+        _saveTubeResult = res;
+        if (res == null) {
+          _saveTubeError = StreamingService.lastDiagnosticMessage ??
+              'SaveTube fallback returned null.';
+        }
+      });
+    } catch (e) {
+      if (!mounted) return;
+      setState(() {
+        _saveTubeError = 'SaveTube error: $e';
+      });
+    } finally {
+      if (mounted) {
+        setState(() => _isTestingSaveTube = false);
+      }
     }
   }
 
@@ -699,6 +738,173 @@ class _StreamExtractionTestScreenState
                 ),
               ],
             ],
+          ],
+
+          const SizedBox(height: 24),
+          const Divider(),
+          const SizedBox(height: 16),
+
+          // SaveTube Fallback & Circuit Breaker Inspector
+          Row(
+            children: [
+              Expanded(
+                child: Text(
+                  '4. SaveTube Fallback & Circuit Breaker',
+                  style: TextStyle(
+                    color: _textPrimary,
+                    fontWeight: FontWeight.bold,
+                    fontSize: 15,
+                  ),
+                ),
+              ),
+              Container(
+                padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
+                decoration: BoxDecoration(
+                  color: _surfaceDark,
+                  borderRadius: BorderRadius.circular(12),
+                  border: Border.all(
+                    color: StreamingService.isDirectCircuitOpen
+                        ? Colors.orangeAccent
+                        : _primary.withValues(alpha: 0.4),
+                  ),
+                ),
+                child: Text(
+                  'Circuit: ${StreamingService.directCircuitState.name}',
+                  style: TextStyle(
+                    color: StreamingService.isDirectCircuitOpen
+                        ? Colors.orangeAccent
+                        : _primary,
+                    fontSize: 12,
+                    fontWeight: FontWeight.bold,
+                  ),
+                ),
+              ),
+            ],
+          ),
+          const SizedBox(height: 12),
+          Wrap(
+            spacing: 12,
+            runSpacing: 8,
+            children: [
+              M3EButton.icon(
+                icon: const Icon(Icons.cloud_sync_rounded, size: 18),
+                label: Text(
+                  _isTestingSaveTube
+                      ? 'Resolving SaveTube...'
+                      : 'Test SaveTube Fallback',
+                ),
+                onPressed: _isTestingSaveTube
+                    ? null
+                    : () => _testSaveTubeFallback(song),
+              ),
+              M3EButton.icon(
+                icon: const Icon(Icons.refresh_rounded, size: 18),
+                label: const Text('Reset Circuit'),
+                onPressed: () {
+                  StreamingService.resetCircuitBreaker();
+                  setState(() {});
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    const SnackBar(
+                      content: Text('Direct extraction circuit reset to closed.'),
+                    ),
+                  );
+                },
+              ),
+              if (_saveTubeResult != null)
+                M3EButton.icon(
+                  icon: const Icon(Icons.network_check_rounded, size: 18),
+                  label: const Text('Test SaveTube HTTP'),
+                  onPressed: () =>
+                      _testHttpReachability(_saveTubeResult!.url),
+                ),
+            ],
+          ),
+          if (_saveTubeError != null) ...[
+            const SizedBox(height: 12),
+            Text(
+              _saveTubeError!,
+              style: const TextStyle(color: Colors.redAccent, fontSize: 13),
+            ),
+          ],
+          if (_saveTubeResult != null) ...[
+            const SizedBox(height: 12),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: _surfaceDark,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: _primary.withValues(alpha: 0.3)),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text(
+                    'Provider: ${_saveTubeResult!.sourceProvider} • '
+                    'Format: ${_saveTubeResult!.container.toUpperCase()} • '
+                    'Bitrate: ${_saveTubeResult!.bitrateKbps.toStringAsFixed(0)} kbps • '
+                    'Duration: ${_saveTubeResult!.durationSeconds ?? "--"}s • '
+                    'Remote Cached: ${_saveTubeResult!.isRemoteCached}',
+                    style: TextStyle(
+                      color: _textPrimary,
+                      fontSize: 12,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  Row(
+                    children: [
+                      Expanded(
+                        child: Text(
+                          _saveTubeResult!.url,
+                          maxLines: 2,
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(
+                            color: _textSecondary,
+                            fontFamily: 'monospace',
+                            fontSize: 11,
+                          ),
+                        ),
+                      ),
+                      IconButton(
+                        icon: const Icon(Icons.copy_rounded, size: 16),
+                        tooltip: 'Copy SaveTube Stream URL',
+                        onPressed: () {
+                          Clipboard.setData(
+                            ClipboardData(text: _saveTubeResult!.url),
+                          );
+                          ScaffoldMessenger.of(context).showSnackBar(
+                            const SnackBar(
+                              content: Text('SaveTube URL copied!'),
+                            ),
+                          );
+                        },
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+          if (_httpStatusLog != null && _manifest == null) ...[
+            const SizedBox(height: 14),
+            Container(
+              width: double.infinity,
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: _surfaceDark,
+                borderRadius: BorderRadius.circular(8),
+                border: Border.all(color: _primary.withValues(alpha: 0.3)),
+              ),
+              child: Text(
+                _httpStatusLog!,
+                style: TextStyle(
+                  color: _textPrimary,
+                  fontFamily: 'monospace',
+                  fontSize: 12,
+                ),
+              ),
+            ),
           ],
         ],
       ),

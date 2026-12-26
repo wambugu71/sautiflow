@@ -57,6 +57,8 @@ class NowPlayingScreen extends StatefulWidget {
   final String? Function(int index)? getArtistId;
   final String? Function(int index)? getStreamUrl;
   final Uint8List? albumArt;
+  final String? album;
+  final VoidCallback? onFindArtwork;
   final String codec; // e.g. 'FLAC'
   final int? durationOverride; // Override duration for online streams
   final String? videoId;
@@ -90,6 +92,8 @@ class NowPlayingScreen extends StatefulWidget {
     this.getArtistId,
     this.getStreamUrl,
     this.albumArt,
+    this.album,
+    this.onFindArtwork,
     this.codec = 'MP3',
     this.durationOverride,
     this.videoId,
@@ -157,7 +161,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
 
   String? _customTitle;
   String? _customArtist;
-  String _customAlbum = 'Unknown Album';
+  String? _customAlbum;
   String _customGenre = 'Unknown Genre';
   String _customYear = '';
   String _customTrackNum = '';
@@ -449,6 +453,10 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
       // Immediately clear custom tag overrides on track change
       _customArtist = null;
       _customTitle = null;
+      _customAlbum = null;
+      _customGenre = 'Unknown Genre';
+      _customYear = '';
+      _customTrackNum = '';
 
       // Immediately clear previous song's lyrics so they don't linger
       _isCustomLyricsLoaded = false;
@@ -517,6 +525,10 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
         oldTitle != newTitle) {
       _customArtist = null;
       _customTitle = null;
+      _customAlbum = null;
+      _customGenre = 'Unknown Genre';
+      _customYear = '';
+      _customTrackNum = '';
       _pendingSeekMs = null;
       _isDragging = false;
       _seekTimeoutTimer?.cancel();
@@ -1025,6 +1037,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
   }
 
   void _showMoreOptionsMenu(BuildContext context) {
+    final findArtwork = widget.onFindArtwork;
     showSautiM3EBottomSheet<void>(
       context,
       builder: (sheetContext) {
@@ -1125,6 +1138,23 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                             _showMusicInfoDialog(context);
                           },
                         ),
+                        if (findArtwork != null)
+                          ListTile(
+                            leading: const Icon(Icons.image_search_rounded,
+                                color: Colors.white),
+                            title: const Text('Find album art',
+                                style: TextStyle(
+                                    color: Colors.white,
+                                    fontWeight: FontWeight.w600)),
+                            subtitle: const Text(
+                                'Search YouTube Music and save a cover offline',
+                                style: TextStyle(
+                                    color: Colors.white54, fontSize: 12)),
+                            onTap: () {
+                              Navigator.pop(sheetContext);
+                              findArtwork();
+                            },
+                          ),
                         ValueListenableBuilder<SleepTimerState>(
                           valueListenable: SleepTimerService.instance.state,
                           builder: (ctx, timer, _) {
@@ -1328,70 +1358,10 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                                     _showRemoveCacheConfirmation(
                                         context, cachedItem, trackTitle);
                                   } else if (!isDownloading) {
-                                    final streamUrl =
-                                        widget.getStreamUrl != null
-                                            ? widget.getStreamUrl!(curIdx)
-                                            : null;
-                                    final messenger =
-                                        ScaffoldMessenger.of(context);
-                                    messenger.showSnackBar(
-                                      SnackBar(
-                                        content: Text(
-                                            'Saving "$trackTitle" to offline downloads...'),
-                                        duration: const Duration(seconds: 2),
-                                      ),
+                                    _saveOffline(
+                                      vid, curIdx, curTrack,
+                                      trackTitle, trackArtist,
                                     );
-                                    CachedStreamService.instance
-                                        .cacheStreamInBackground(
-                                      videoId: vid,
-                                      streamUrl: streamUrl ?? '',
-                                      title: trackTitle,
-                                      artist: trackArtist,
-                                      thumbnailUrl: curTrack?.thumbnailUrl ??
-                                          (widget.albumArt == null
-                                              ? null
-                                              : vid),
-                                      durationSeconds:
-                                          curTrack?.durationSeconds,
-                                      isUserDownload: true,
-                                    )
-                                        .then((success) {
-                                      if (mounted) {
-                                        if (success) {
-                                          ScaffoldMessenger.of(context)
-                                              .showSnackBar(
-                                            SnackBar(
-                                              content: Row(
-                                                children: [
-                                                  const Icon(
-                                                      Icons
-                                                          .check_circle_rounded,
-                                                      color: Colors.greenAccent,
-                                                      size: 20),
-                                                  const SizedBox(width: 8),
-                                                  Expanded(
-                                                    child: Text(
-                                                        'Saved "$trackTitle" to offline downloads'),
-                                                  ),
-                                                ],
-                                              ),
-                                              duration:
-                                                  const Duration(seconds: 3),
-                                            ),
-                                          );
-                                        } else {
-                                          ScaffoldMessenger.of(context)
-                                              .showSnackBar(
-                                            SnackBar(
-                                              content: Text(
-                                                  'Could not save "$trackTitle" offline. Please try again.'),
-                                              duration:
-                                                  const Duration(seconds: 3),
-                                            ),
-                                          );
-                                        }
-                                      }
-                                    });
                                   }
                                 },
                               );
@@ -1753,6 +1723,45 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
     );
   }
 
+  Future<void> _saveOffline(
+    String videoId,
+    int index,
+    TrackInfo? track,
+    String title,
+    String artist,
+  ) async {
+    final messenger = ScaffoldMessenger.of(context);
+    messenger.showSnackBar(SnackBar(
+      content: Text('Saving "$title" to offline downloads...'),
+      duration: const Duration(seconds: 2),
+    ));
+    final success = await CachedStreamService.instance.cacheStreamInBackground(
+      videoId: videoId,
+      streamUrl: widget.getStreamUrl?.call(index) ?? '',
+      title: title,
+      artist: artist,
+      thumbnailUrl: track?.thumbnailUrl,
+      album: track?.album ?? widget.album,
+      albumId: track?.albumId,
+      albumArtist: track?.albumArtist,
+      trackNumber: track?.trackNumber,
+      durationSeconds: track?.durationSeconds ?? widget.durationOverride,
+      isUserDownload: true,
+    );
+    if (!mounted || !messenger.mounted) return;
+    messenger.showSnackBar(SnackBar(
+      content: success
+          ? Row(children: [
+              const Icon(Icons.check_circle_rounded,
+                  color: Colors.greenAccent, size: 20),
+              const SizedBox(width: 8),
+              Expanded(child: Text('Saved "$title" to offline downloads')),
+            ])
+          : Text('Could not save "$title" offline. Please try again.'),
+      duration: const Duration(seconds: 3),
+    ));
+  }
+
   Widget _buildStreamCacheButton({
     required TrackInfo? curTrack,
     required PlayerStatus status,
@@ -1822,57 +1831,9 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
         return M3EIconButton(
           variant: M3EIconButtonVariant.outlined,
           icon: const Icon(Icons.download_rounded),
-          onPressed: () async {
-            final streamUrl = widget.getStreamUrl != null
-                ? widget.getStreamUrl!(status.currentIndex)
-                : null;
-            ScaffoldMessenger.of(context).showSnackBar(
-              SnackBar(
-                content: Text('Saving "$title" to offline downloads...'),
-                duration: const Duration(seconds: 2),
-              ),
-            );
-            CachedStreamService.instance
-                .cacheStreamInBackground(
-              videoId: videoId,
-              streamUrl: streamUrl ?? '',
-              title: title,
-              artist: subtitle,
-              thumbnailUrl: curTrack?.thumbnailUrl ??
-                  (widget.albumArt == null ? null : videoId),
-              durationSeconds: curTrack?.durationSeconds,
-              isUserDownload: true,
-            )
-                .then((success) {
-              if (mounted) {
-                if (success) {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Row(
-                        children: [
-                          const Icon(Icons.check_circle_rounded,
-                              color: Colors.greenAccent, size: 20),
-                          const SizedBox(width: 8),
-                          Expanded(
-                            child: Text('Saved "$title" to offline downloads'),
-                          ),
-                        ],
-                      ),
-                      duration: const Duration(seconds: 3),
-                    ),
-                  );
-                } else {
-                  ScaffoldMessenger.of(context).showSnackBar(
-                    SnackBar(
-                      content: Text(
-                          'Could not save "$title" offline. Please try again.'),
-                      duration: const Duration(seconds: 3),
-                    ),
-                  );
-                }
-              }
-            });
-          },
+          onPressed: () => _saveOffline(
+            videoId, status.currentIndex, curTrack, title, subtitle,
+          ),
         );
       },
     );
@@ -1942,7 +1903,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
       context,
       title: _customTitle ?? rawTitle,
       artist: _customArtist ?? widget.artist,
-      album: _customAlbum,
+      album: _customAlbum ?? widget.album ?? 'Unknown Album',
       genre: _customGenre,
       year: _customYear,
       trackNumber: _customTrackNum,
@@ -2815,10 +2776,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                                                                           subtitle,
                                                                       artistId:
                                                                           dynamicArtistId,
-                                                                      thumbnailUrl: widget.albumArt ==
-                                                                              null
-                                                                          ? null
-                                                                          : trackId,
+                                                                      thumbnailUrl: curTrack?.thumbnailUrl,
                                                                       durationSeconds:
                                                                           duration
                                                                               .inSeconds,
@@ -3583,11 +3541,7 @@ class _NowPlayingScreenState extends State<NowPlayingScreen>
                                                         artist: subtitle,
                                                         artistId:
                                                             dynamicArtistId,
-                                                        thumbnailUrl:
-                                                            widget.albumArt ==
-                                                                    null
-                                                                ? null
-                                                                : trackId,
+                                                        thumbnailUrl: curTrack?.thumbnailUrl,
                                                         durationSeconds:
                                                             duration.inSeconds,
                                                         likedAt: DateTime.now(),

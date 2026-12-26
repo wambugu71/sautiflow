@@ -8,7 +8,6 @@ import 'dart:ui';
 import 'package:dart_ytmusic_api/dart_ytmusic_api.dart'; // Added
 import 'package:material_ui/material_ui.dart';
 import 'package:flutter/services.dart';
-import 'package:flutter_cache_manager/flutter_cache_manager.dart';
 import 'database/app_database.dart';
 import 'models/track_metadata.dart';
 import 'database/migration_helper.dart';
@@ -22,6 +21,8 @@ import 'package:path_provider/path_provider.dart';
 import 'package:sautiflow/sautiflow.dart';
 import 'services/app_theme_service.dart';
 import 'services/artwork_theme_service.dart';
+import 'services/track_artwork_service.dart';
+import 'widgets/album_art_search_dialog.dart';
 import 'services/file_deletion_helper.dart';
 import 'package:flutter_localizations/flutter_localizations.dart'
     hide GlobalMaterialLocalizations;
@@ -343,7 +344,7 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
 
   // Metadata mapping for online tracks stored in local temporary files
   final Map<Uri, TrackInfo> _onlineTrackMetadata = {};
-  final Map<String, Uint8List> _thumbnailCache = {};
+  final Map<Uri, StreamResolutionResult> _resolvedStreamInfo = {};
 
   bool _nativeNetworkStreamingSupported = false;
   bool _allowInvalidTlsForDownloads = false;
@@ -370,6 +371,7 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
   StreamSubscription<AudioFocusSettings>? _audioFocusSubscription;
   StreamSubscription? _bufferingSubscription;
   StreamSubscription<StreamTelemetry>? _telemetrySubscription;
+  StreamSubscription<String>? _streamingLogSubscription;
   StreamSubscription<AudioHardwareSpecs>? _hardwareSubscription;
   final Set<String> _retriedStreamVideoIds = <String>{};
   String _lastLoggedStreamError = '';
@@ -749,12 +751,13 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
   bool _permissionCheckInFlight = false;
   bool _recheckedNotificationOnPlayback = false;
 
-  void _showOfflineSnackBar({String? message}) {
+  void _showOfflineSnackBar({String? message, bool important = false}) {
     if (!mounted) return;
     final now = DateTime.now();
-    if (_lastOfflineSnackBarTime != null &&
+    if (!important &&
+        _lastOfflineSnackBarTime != null &&
         now.difference(_lastOfflineSnackBarTime!).inSeconds < 10) {
-      return; // Debounce snackbar
+      return; // Debounce routine connectivity notices
     }
     _lastOfflineSnackBarTime = now;
     final messenger = ScaffoldMessenger.maybeOf(context);
@@ -763,7 +766,11 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
       SnackBar(
         content: Row(
           children: [
-            const Icon(Icons.wifi_off_rounded, color: Colors.white, size: 20),
+            Icon(
+              important ? Icons.error_outline_rounded : Icons.wifi_off_rounded,
+              color: Colors.white,
+              size: 20,
+            ),
             const SizedBox(width: 10),
             Expanded(
               child: Text(
@@ -773,7 +780,7 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
             ),
           ],
         ),
-        duration: const Duration(seconds: 4),
+        duration: Duration(seconds: important ? 5 : 4),
         behavior: SnackBarBehavior.floating,
       ),
     );
@@ -907,19 +914,32 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
     _telemetrySubscription = _player.streamTelemetryStream.listen((tel) {
       if (!mounted) return;
       if (tel.state == StreamPlaybackState.error || tel.errorCode != 0) {
-        final errMsg = 'Stream playback failed (code ${tel.errorCode})';
-        final idx = _status.value.currentIndex;
+        final detailMsg =
+            tel.errorMessage.isNotEmpty ? ' - ${tel.errorMessage}' : '';
+        final errMsg =
+            'Stream playback failed (code ${tel.errorCode}$detailMsg)';
+        final rawIdx = _status.value.currentIndex;
+        final idx = (rawIdx >= 0 && rawIdx < _playlist.length)
+            ? rawIdx
+            : (_playlist.isNotEmpty ? 0 : -1);
         final curSource =
             (idx >= 0 && idx < _playlist.length) ? _playlist[idx] : null;
         final track =
-            curSource != null ? _onlineTrackMetadata[curSource.uri] : null;
+            (curSource != null ? _onlineTrackMetadata[curSource.uri] : null) ??
+                ((idx >= 0 && idx < _currentUiQueue.length)
+                    ? _currentUiQueue[idx]
+                    : null);
         final errKey = '${track?.videoId ?? curSource?.uri}_$errMsg';
         if (_lastLoggedStreamError != errKey) {
           _lastLoggedStreamError = errKey;
           _logs.insert(0, '[stream-error] $errMsg');
           _logUpdateCounter.value++;
           if (track != null && track.videoId.isNotEmpty) {
-            unawaited(_recoverFromStreamError(track, idx));
+            unawaited(_recoverFromStreamError(
+              track,
+              idx,
+              errorCode: tel.errorCode,
+            ));
           }
         }
       } else if (tel.state == StreamPlaybackState.playing ||
@@ -945,10 +965,17 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
     }
 
     // Load persisted app state (settings, queue, etc.)
-    _loadAppState();
-    CachedStreamService.instance.init();
+    unawaited(_loadAppState());
     LastFmService.instance.init();
     LastFmService.instance.logStream.listen((line) {
+      _logs.insert(0, '[${DateTime.now().toIso8601String()}] $line');
+      if (_logs.length > 200) {
+        _logs.removeRange(200, _logs.length);
+      }
+      _logUpdateCounter.value++;
+    });
+    _streamingLogSubscription = StreamingService.logStream.listen((line) {
+      if (!mounted) return;
       _logs.insert(0, '[${DateTime.now().toIso8601String()}] $line');
       if (_logs.length > 200) {
         _logs.removeRange(200, _logs.length);
@@ -1121,6 +1148,7 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
   }
 
   Future<void> _applyReplayGain() async {
+    if (_isArtworkFetchPending) return;
     final rgState = await AppStateService.instance.loadReplayGainSettings();
     final metadata = _metadata.value;
 
@@ -1151,6 +1179,7 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
   }
 
   Future<void> _loadAppState() async {
+    final cacheReady = CachedStreamService.instance.init();
     final engine = await AppStateService.instance.loadEngineSettings();
 
     setState(() {
@@ -1276,6 +1305,8 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
     final focusSettings =
         await AppStateService.instance.loadAudioFocusSettings();
     final queueData = await AppStateService.instance.loadQueue();
+    await cacheReady;
+    if (!mounted) return;
     if (queueData.tracks.isNotEmpty) {
       _logs.insert(0,
           '[init] Restoring saved queue (${queueData.tracks.length} tracks)...');
@@ -1384,7 +1415,11 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
     _audioFocusSubscription?.cancel();
     _bufferingSubscription?.cancel();
     _telemetrySubscription?.cancel();
+    _streamingLogSubscription?.cancel();
     _hardwareSubscription?.cancel();
+    _lookaheadDebounceTimer?.cancel();
+    _lookaheadCancelToken?.cancel();
+    _activeQueueJumpCancelToken?.cancel();
     _metadata.removeListener(_applyReplayGain);
     _metadata.removeListener(_extractArtworkTheme);
     _themeModeSub?.cancel();
@@ -1397,6 +1432,7 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
     ProximityGestureService.instance.dispose();
     _status.dispose();
     _player.dispose();
+    StreamingService.dispose();
     super.dispose();
   }
 
@@ -1498,7 +1534,11 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
           title: title,
           artist: initialArtist,
           duration: Duration(milliseconds: finalDurationSecs * 1000),
-          artUri: initialOnline?.thumbnailUrl,
+          artUri: initialOnline == null || source.uri.scheme == 'file'
+              ? null
+              : TrackArtworkService.candidates(initialOnline.videoId,
+                      initialOnline.thumbnailUrl)
+                  .firstOrNull,
         ),
       );
 
@@ -1727,20 +1767,10 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
     AudioSource source,
     Uint8List? albumArt,
   ) async {
-    final onlineTrack = _onlineTrackMetadata[source.uri];
-    final thumbUrl = onlineTrack?.thumbnailUrl;
-    if (thumbUrl != null && thumbUrl.isNotEmpty) {
-      try {
-        final cachedFile = await DefaultCacheManager().getSingleFile(thumbUrl);
-        return cachedFile.uri.toString();
-      } catch (e) {
-        _logs.insert(
-            0, '[metadata] Artwork cache failed, using URL directly: $e');
-        return thumbUrl;
-      }
+    if (albumArt != null && albumArt.isNotEmpty) {
+      return _buildNowPlayingArtUri(albumArt);
     }
-
-    return _buildNowPlayingArtUri(albumArt);
+    return _onlineTrackMetadata[source.uri]?.thumbnailUrl;
   }
 
   Future<String?> _buildNowPlayingArtUri(Uint8List? albumArt) async {
@@ -1936,26 +1966,23 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
       final nextSource = _playlist[nextIndex];
       try {
         Uint8List? nextArt;
-        if (_onlineTrackMetadata.containsKey(nextSource.uri)) {
-          final thumbUrl = _onlineTrackMetadata[nextSource.uri]?.thumbnailUrl;
-          if (thumbUrl != null && thumbUrl.isNotEmpty) {
-            if (_thumbnailCache.containsKey(thumbUrl)) {
-              nextArt = _thumbnailCache[thumbUrl];
-            } else {
-              final cachedFile =
-                  await DefaultCacheManager().getFileFromCache(thumbUrl);
-              if (cachedFile != null && await cachedFile.file.exists()) {
-                nextArt = await cachedFile.file.readAsBytes();
-              }
-            }
-          }
+        final track = _onlineTrackMetadata[nextSource.uri];
+        if (track != null) {
+          final cover = await TrackArtworkService.instance.loadStream(
+            track.videoId,
+            track.thumbnailUrl,
+            cached: _cachedItemFor(track),
+            offline: true,
+          );
+          nextArt = cover?.bytes;
         } else if (nextSource.uri.scheme == 'file') {
           final rawPath = _safeFilePathFromUri(nextSource.uri);
           final path = rawPath != null ? CueVirtualPath.strip(rawPath) : null;
           if (path != null) {
             final meta =
                 await _readLocalTrackMetadataOffload(path, getImage: true);
-            nextArt = meta.albumArt;
+            nextArt = meta.albumArt ??
+                await TrackArtworkService.instance.selection(_artworkKey(nextSource));
           }
         }
 
@@ -1976,6 +2003,71 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
     }
   }
 
+  CachedStreamItem? _cachedItemFor(TrackInfo track) {
+    if (track.videoId.contains('/') || track.videoId.contains(r'\')) return null;
+    return CachedStreamService.instance.getCachedItem(track.videoId);
+  }
+
+  String _artworkKey(AudioSource source) {
+    final online = _onlineTrackMetadata[source.uri];
+    if (online != null) return online.videoId;
+    if (!source.isClipped) return source.uri.toString();
+    return '${source.uri}#${source.clipStart?.inMilliseconds ?? 0}-${source.clipEnd?.inMilliseconds ?? -1}';
+  }
+
+  Future<void> _findArtwork(BuildContext context, AudioSource source,
+      TrackMetadata meta, int requestId) async {
+    bool stillCurrent() {
+      final index = _status.value.currentIndex;
+      return mounted &&
+          index >= 0 && index < _playlist.length &&
+          _playlist[index] == source &&
+          requestId == _metadataRequestId &&
+          identical(_metadata.value, meta);
+    }
+    if (!stillCurrent()) return;
+    final track = _onlineTrackMetadata[source.uri];
+    final key = _artworkKey(source);
+    final bytes = await AlbumArtSearchDialog(
+      title: meta.title ?? _nameFromSource(source),
+      artist: meta.artist,
+      search: TrackArtworkService.instance.search,
+    ).show(context, isCurrent: stillCurrent);
+    if (bytes == null || !context.mounted) return;
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await TrackArtworkService.instance.saveSelection(key, bytes,
+          cached: track == null ? null : _cachedItemFor(track));
+    } catch (_) {
+      if (context.mounted) {
+        messenger.showSnackBar(const SnackBar(
+            content: Text('Could not save album art.')));
+      }
+      return;
+    }
+    if (!stillCurrent()) return;
+    _metadata.value = TrackMetadata(meta.artist, bytes,
+        folderArtwork: meta.folderArtwork,
+        replayGainTrack: meta.replayGainTrack,
+        replayGainAlbum: meta.replayGainAlbum,
+        artistId: meta.artistId,
+        title: meta.title,
+        album: meta.album);
+    if (context.mounted) {
+      messenger.showSnackBar(const SnackBar(
+          content: Text('Album art saved for offline playback.')));
+    }
+    final artUri = await _buildNowPlayingArtUri(bytes);
+    if (!mounted || requestId != _metadataRequestId) return;
+    unawaited(_player.updateNowPlaying(
+      id: 'track_${_lastPublishedNowPlayingIndex}_$_lastPublishedNowPlayingUri',
+      title: _nameFromSource(source),
+      artist: meta.artist,
+      duration: Duration(seconds: _lastPublishedDurationSecs),
+      artUri: artUri,
+    ));
+  }
+
   Future<void> _updateMetadata(AudioSource source) async {
     if (_lastMetadataSource == source) return;
     _lastMetadataSource = source;
@@ -1983,52 +2075,29 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
 
     String artist = _subtitleFromSource(source);
     String? title = source.title;
-    String? album;
+    String? album = source.album;
     String? artistId;
     Uint8List? albumArt;
     Uint8List? folderArtwork;
     double? rgTrack = source.replayGainTrackDb;
     double? rgAlbum = source.replayGainAlbumDb;
-    bool isOnlineTrackWithThumbnail = false;
-
-    if (_onlineTrackMetadata.containsKey(source.uri)) {
-      final track = _onlineTrackMetadata[source.uri]!;
+    _isArtworkFetchPending = true;
+    _metadata.value = TrackMetadata(artist, null, title: title, album: album,
+        replayGainTrack: rgTrack, replayGainAlbum: rgAlbum);
+    final track = _onlineTrackMetadata[source.uri];
+    if (track != null) {
       artist = track.artist;
       if (track.title.isNotEmpty) title = track.title;
       artistId = track.artistId;
-      if (track.thumbnailUrl != null) {
-        isOnlineTrackWithThumbnail = true;
-        if (_thumbnailCache.containsKey(track.thumbnailUrl)) {
-          albumArt = _thumbnailCache[track.thumbnailUrl];
-        } else {
-          try {
-            final client = HttpClient();
-            final req = await client.getUrl(Uri.parse(track.thumbnailUrl!));
-            final res = await req.close();
-            if (res.statusCode == 200) {
-              final bytes = <int>[];
-              await for (var chunk in res) {
-                bytes.addAll(chunk);
-              }
-              albumArt = Uint8List.fromList(bytes);
-              if (_thumbnailCache.length >= 200) {
-                _thumbnailCache.remove(_thumbnailCache.keys.first);
-              }
-              _thumbnailCache[track.thumbnailUrl!] = albumArt;
-            }
-            client.close(force: true);
-          } catch (e) {
-            _logs.insert(0, '[metadata] Failed to download thumbnail: $e');
-            if (mounted) setState(() {});
-          }
-          if (!mounted || reqId != _metadataRequestId || _lastMetadataSource != source) {
-            return;
-          }
-        }
-      }
-    }
-
-    if (!isOnlineTrackWithThumbnail) {
+      final cached = _cachedItemFor(track);
+      album = track.album ?? cached?.album ?? album;
+      final cover = cached == null
+          ? await TrackArtworkService.instance.loadStream(
+              track.videoId, track.thumbnailUrl)
+          : await CachedStreamService.instance.loadArtwork(cached,
+              thumbnailUrl: track.thumbnailUrl);
+      albumArt = cover?.bytes;
+    } else {
       try {
         final uri = source.uri;
         String? filePath;
@@ -2132,7 +2201,7 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
           } catch (e) {
             _logs.insert(0, '[metadata] Read error: $e');
           }
-        } else if (!_onlineTrackMetadata.containsKey(source.uri)) {
+        } else {
           _logs.insert(0, '[metadata] Could not resolve file path for $uri');
           if (mounted) setState(() {});
         }
@@ -2142,6 +2211,9 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
       }
     }
 
+    if (track == null && (albumArt == null || albumArt.isEmpty)) {
+      albumArt = await TrackArtworkService.instance.selection(_artworkKey(source));
+    }
     if (!mounted || reqId != _metadataRequestId || _lastMetadataSource != source) {
       return;
     }
@@ -2367,8 +2439,15 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
         _currentUiQueue.addAll(newTracks);
       });
 
-      // Lookahead resolution: resolve next track immediately for gapless preload, then rest in background
-      _resolveLookaheadAndAppend(newTracks, sessionId: session);
+      // Lookahead resolution: surf-debounced +1 preload
+      _scheduleLookahead(
+        (token) => _resolveLookaheadAndAppend(
+          newTracks,
+          sessionId: session,
+          cancelToken: token,
+        ),
+        immediate: _isTrackLocallyReady(newTracks.first),
+      );
     } catch (e) {
       if (!mounted || _playbackSessionId != session) return;
       _logs.insert(0, '[stream] Failed to fetch Up Next: $e');
@@ -2395,6 +2474,10 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
           artist: track.artist,
           thumbnailUrl: track.thumbnailUrl,
           durationSeconds: track.durationSeconds,
+          album: track.album,
+          albumId: track.albumId,
+          albumArtist: track.albumArtist,
+          trackNumber: track.trackNumber,
           filePath: filePath,
           streamUrl: streamUrl,
           fileSizeBytes: File(filePath).lengthSync(),
@@ -2516,6 +2599,10 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
             artist: track.artist,
             thumbnailUrl: track.thumbnailUrl,
             durationSeconds: track.durationSeconds,
+            album: track.album,
+            albumId: track.albumId,
+            albumArtist: track.albumArtist,
+            trackNumber: track.trackNumber,
             filePath: filePath,
             fileSizeBytes: File(filePath).lengthSync(),
           );
@@ -2538,6 +2625,10 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
           artist: resolvedTrack.artist,
           thumbnailUrl: resolvedTrack.thumbnailUrl,
           durationSeconds: resolvedTrack.durationSeconds,
+          album: resolvedTrack.album,
+          albumId: resolvedTrack.albumId,
+          albumArtist: resolvedTrack.albumArtist,
+          trackNumber: resolvedTrack.trackNumber,
           isUserDownload: false, // Volatile stream cache in temp directory
         );
       });
@@ -2629,6 +2720,40 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
         b.replaceAll('/', r'\').toLowerCase();
   }
 
+  bool _isTrackLocallyReady(TrackInfo track) {
+    if (_isLocalTrack(track)) return true;
+    if (_playlist.any((s) => _sourceMatchesTrack(s, track))) return true;
+    final cached = CachedStreamService.instance.getCachedItem(track.videoId);
+    return cached != null && File(cached.filePath).existsSync();
+  }
+
+  void _scheduleLookahead(
+    void Function(StreamCancelToken token) action, {
+    bool immediate = false,
+  }) {
+    _lookaheadDebounceTimer?.cancel();
+    _lookaheadCancelToken?.cancel();
+    final token = StreamCancelToken();
+    _lookaheadCancelToken = token;
+
+    if (immediate) {
+      action(token);
+      return;
+    }
+
+    final session = _playbackSessionId;
+    final jumpGen = _queueJumpGeneration;
+    _lookaheadDebounceTimer = Timer(const Duration(seconds: 10), () {
+      if (!mounted ||
+          token.isCancelled ||
+          _playbackSessionId != session ||
+          _queueJumpGeneration != jumpGen) {
+        return;
+      }
+      action(token);
+    });
+  }
+
   void _ensureLookaheadForActiveTrack(AudioSource currentSource) {
     if (_currentUiQueue.isEmpty) return;
 
@@ -2642,19 +2767,41 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
 
     if (queueIdx != -1 && queueIdx + 1 < _currentUiQueue.length) {
       final nextTrack = _currentUiQueue[queueIdx + 1];
-      _ensureTrackInPlaylist(nextTrack).then((success) {
-        // If the immediate next track failed to resolve (e.g. broken/geoblocked/offline),
-        // try to look ahead one more track so the playback pipeline doesn't stall
-        if (!success && queueIdx + 2 < _currentUiQueue.length) {
-          _ensureTrackInPlaylist(_currentUiQueue[queueIdx + 2]);
-        }
-      });
+      final session = _playbackSessionId;
+      _scheduleLookahead(
+        (token) {
+          _ensureTrackInPlaylist(
+            nextTrack,
+            sessionId: session,
+            cancelToken: token,
+          ).then((success) {
+            if (!success &&
+                !token.isCancelled &&
+                queueIdx + 2 < _currentUiQueue.length) {
+              _ensureTrackInPlaylist(
+                _currentUiQueue[queueIdx + 2],
+                sessionId: session,
+                cancelToken: token,
+              );
+            }
+          });
+        },
+        immediate: _isTrackLocallyReady(nextTrack),
+      );
     }
   }
 
-  Future<bool> _ensureTrackInPlaylist(TrackInfo track, {int? sessionId}) async {
+  Future<bool> _ensureTrackInPlaylist(
+    TrackInfo track, {
+    int? sessionId,
+    StreamCancelToken? cancelToken,
+  }) async {
     final session = sessionId ?? _playbackSessionId;
-    if (!mounted || _playbackSessionId != session) return false;
+    if (!mounted ||
+        _playbackSessionId != session ||
+        cancelToken?.isCancelled == true) {
+      return false;
+    }
 
     final alreadyInPlaylist = _playlist.any((src) => _sourceMatchesTrack(src, track));
     if (alreadyInPlaylist) return true;
@@ -2662,7 +2809,10 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
     // Handle genuine local tracks (e.g. from local folder or restored local queue)
     if (_isLocalTrack(track)) {
       final fileSrc = _localSourceFromTrack(track);
-      if (fileSrc != null && mounted && _playbackSessionId == session) {
+      if (fileSrc != null &&
+          mounted &&
+          _playbackSessionId == session &&
+          cancelToken?.isCancelled != true) {
         setState(() {
           _playlist.add(fileSrc);
         });
@@ -2675,7 +2825,11 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
     // Check if track is already cached offline on disk
     final cached = CachedStreamService.instance.getCachedItem(track.videoId);
     if (cached != null && File(cached.filePath).existsSync()) {
-      if (!mounted || _playbackSessionId != session) return false;
+      if (!mounted ||
+          _playbackSessionId != session ||
+          cancelToken?.isCancelled == true) {
+        return false;
+      }
       final fileSrc = AudioSource.uri(File(cached.filePath).uri);
       _onlineTrackMetadata[fileSrc.uri] = track;
       setState(() {
@@ -2686,13 +2840,25 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
     }
 
     try {
-      final url = await StreamingService.resolveStreamUrl(track.videoId);
-      if (!mounted || _playbackSessionId != session) return false;
-      if (url != null) {
-        final src = await _materializeSource(Uri.parse(url));
-        if (src != null && mounted && _playbackSessionId == session) {
+      final detail = await StreamingService.resolveStreamDetailed(
+        track.videoId,
+        interactive: false,
+        cancelToken: cancelToken,
+      );
+      if (!mounted ||
+          _playbackSessionId != session ||
+          cancelToken?.isCancelled == true) {
+        return false;
+      }
+      if (detail != null) {
+        final src = await _materializeSource(Uri.parse(detail.url));
+        if (src != null &&
+            mounted &&
+            _playbackSessionId == session &&
+            cancelToken?.isCancelled != true) {
           _onlineTrackMetadata[src.uri] = track;
-          _registerCachedStreamMeta(src, track, streamUrl: url);
+          _resolvedStreamInfo[src.uri] = detail;
+          _registerCachedStreamMeta(src, track, streamUrl: detail.url);
           setState(() {
             _playlist.add(src);
           });
@@ -2712,18 +2878,35 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
 
   Future<void> _recoverFromStreamError(
     TrackInfo track,
-    int failedPlaylistIndex,
-  ) async {
+    int failedPlaylistIndex, {
+    int? errorCode,
+  }) async {
     final videoId = track.videoId;
     if (videoId.isEmpty) return;
 
-    // Evict stale/403 URL from StreamingService in-memory cache immediately
-    StreamingService.evictFromCache(videoId);
+    final failedSource = (failedPlaylistIndex >= 0 &&
+            failedPlaylistIndex < _playlist.length)
+        ? _playlist[failedPlaylistIndex]
+        : null;
+    final failedDetail = failedSource != null
+        ? _resolvedStreamInfo[failedSource.uri]
+        : null;
+    final wasFallback = failedDetail?.isFallback ??
+        (failedSource?.uri.host.toLowerCase().contains('savetube') ?? false);
+
+    StreamingService.reportPlaybackFailure(
+      videoId,
+      wasFallback: wasFallback,
+      errorCode: errorCode,
+      sourceProvider: failedDetail?.sourceProvider,
+    );
 
     // Retry re-resolving once per videoId to avoid infinite loops
     if (_retriedStreamVideoIds.contains(videoId)) {
       _showOfflineSnackBar(
-        message: 'Stream playback failed for "${track.title}".',
+        message:
+            'Stream playback failed for "${track.title}". All stream sources failed.',
+        important: true,
       );
       return;
     }
@@ -2732,23 +2915,46 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
     final session = _playbackSessionId;
     _logs.insert(
       0,
-      '[stream-recovery] Evicted stale URL and re-resolving "${track.title}"...',
+      wasFallback
+          ? '[stream-recovery] Refreshing expired fallback URL for "${track.title}"...'
+          : '[stream-recovery] Retrying failed direct stream for "${track.title}"...',
     );
 
     try {
-      final detail = await StreamingService.resolveStreamDetailed(videoId);
+      // Keep the Android chain intact on playback-time direct failures:
+      // reportPlaybackFailure trips only the failed engine's breaker, so the
+      // retry naturally uses the next engine (NewPipeExtractor) before SaveTube.
+      final forceFallback = !wasFallback &&
+          !StreamingService.isAndroidPlatform &&
+          await AppStateService.instance.loadEnableHostedFallback();
+      final detail = await StreamingService.resolveStreamDetailed(
+        videoId,
+        forceFallback: forceFallback,
+        interactive: true,
+      );
       if (!mounted || _playbackSessionId != session) return;
       if (detail == null) {
         _showOfflineSnackBar(
-          message: 'Unable to play "${track.title}". Please check your connection.',
+          message:
+              'Unable to play "${track.title}". All stream sources failed.',
+          important: true,
         );
         return;
       }
 
       final freshSrc = await _materializeSource(Uri.parse(detail.url));
-      if (!mounted || _playbackSessionId != session || freshSrc == null) return;
+      if (!mounted || _playbackSessionId != session) return;
+      if (freshSrc == null) {
+        _showOfflineSnackBar(
+          message:
+              'Unable to play "${track.title}". All stream sources failed.',
+          important: true,
+        );
+        return;
+      }
 
       _onlineTrackMetadata[freshSrc.uri] = track;
+      _resolvedStreamInfo[freshSrc.uri] = detail;
       _registerCachedStreamMeta(freshSrc, track, streamUrl: detail.url);
 
       final targetIdx = (failedPlaylistIndex >= 0 &&
@@ -2772,161 +2978,143 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
       );
       _logs.insert(
         0,
-        '[stream-recovery] ✓ Re-queued stream for "${track.title}"',
+        '[stream-recovery] ✓ Re-queued ${detail.sourceProvider} stream for "${track.title}"',
       );
     } catch (e) {
       _logs.insert(0, '[stream-recovery] Failed to recover "${track.title}": $e');
+      if (mounted && _playbackSessionId == session) {
+        _showOfflineSnackBar(
+          message:
+              'Unable to play "${track.title}". All stream sources failed.',
+          important: true,
+        );
+      }
     }
   }
 
-  Future<void> _resolveLookaheadAndAppend(List<TrackInfo> tracks, {int? sessionId}) async {
+  Future<void> _resolveLookaheadAndAppend(
+    List<TrackInfo> tracks, {
+    int? sessionId,
+    StreamCancelToken? cancelToken,
+  }) async {
     final session = sessionId ?? _playbackSessionId;
     if (tracks.isEmpty) return;
-    if (!mounted || _playbackSessionId != session) return;
+    if (!mounted ||
+        _playbackSessionId != session ||
+        cancelToken?.isCancelled == true) {
+      return;
+    }
 
-    // 1. Immediately resolve and add the first lookahead track for gapless preload
-    final firstTrack = tracks.first;
+    // Sliding-window preload: only resolve the immediate next track (+1) so we
+    // don't hammer SaveTube/YouTube or waste mobile bandwidth on unplayed queue items.
+    // Subsequent tracks are preloaded lazily via _ensureLookaheadForActiveTrack().
     bool isNetworkDown = false;
-    try {
-      if (_isLocalTrack(firstTrack)) {
-        final src = _localSourceFromTrack(firstTrack);
-        if (src != null) {
-          final alreadyIn =
-              _playlist.any((s) => _sourceMatchesTrack(s, firstTrack));
-          if (!alreadyIn) {
-            setState(() {
-              _playlist.add(src);
-            });
-            _player.addAudioSource(src);
-            _logs.insert(
-                0, '[local] Lookahead added local track: ${firstTrack.title}');
-          }
-        }
-      } else {
-        final cachedFirst =
-            CachedStreamService.instance.getCachedItem(firstTrack.videoId);
-        if (cachedFirst != null && File(cachedFirst.filePath).existsSync()) {
-          if (!mounted || _playbackSessionId != session) return;
-          final src = AudioSource.uri(File(cachedFirst.filePath).uri);
-          final alreadyIn = _playlist.any((s) =>
-              _onlineTrackMetadata[s.uri]?.videoId == firstTrack.videoId);
-          if (!alreadyIn) {
-            _onlineTrackMetadata[src.uri] = firstTrack;
-            setState(() {
-              _playlist.add(src);
-            });
-            _player.addAudioSource(src);
-            _logs.insert(
-                0, '[stream] Lookahead loaded from cache: ${firstTrack.title}');
+    final maxProbe = tracks.length > 1 ? 2 : 1;
+    for (int i = 0; i < maxProbe; i++) {
+      if (!mounted ||
+          _playbackSessionId != session ||
+          cancelToken?.isCancelled == true) {
+        return;
+      }
+      final candidate = tracks[i];
+      try {
+        if (_isLocalTrack(candidate)) {
+          final src = _localSourceFromTrack(candidate);
+          if (src != null) {
+            final alreadyIn =
+                _playlist.any((s) => _sourceMatchesTrack(s, candidate));
+            if (!alreadyIn) {
+              setState(() {
+                _playlist.add(src);
+              });
+              _player.addAudioSource(src);
+              _logs.insert(
+                  0, '[local] Lookahead added local track: ${candidate.title}');
+            }
+            return;
           }
         } else {
-          final firstUrl =
-              await StreamingService.resolveStreamUrl(firstTrack.videoId);
-          if (!mounted || _playbackSessionId != session) return;
-          if (firstUrl != null) {
-            final src = await _materializeSource(Uri.parse(firstUrl));
-            if (src != null && mounted && _playbackSessionId == session) {
-              final alreadyIn = _playlist.any((s) =>
-                  _onlineTrackMetadata[s.uri]?.videoId == firstTrack.videoId);
-              if (!alreadyIn) {
-                _onlineTrackMetadata[src.uri] = firstTrack;
-                _registerCachedStreamMeta(src, firstTrack, streamUrl: firstUrl);
-                setState(() {
-                  _playlist.add(src);
-                });
-                _player.addAudioSource(src);
-                _logs.insert(
-                    0, '[stream] Lookahead preloaded: ${firstTrack.title}');
-              }
+          final cached =
+              CachedStreamService.instance.getCachedItem(candidate.videoId);
+          if (cached != null && File(cached.filePath).existsSync()) {
+            if (!mounted ||
+                _playbackSessionId != session ||
+                cancelToken?.isCancelled == true) {
+              return;
             }
+            final src = AudioSource.uri(File(cached.filePath).uri);
+            final alreadyIn = _playlist.any((s) =>
+                _onlineTrackMetadata[s.uri]?.videoId == candidate.videoId);
+            if (!alreadyIn) {
+              _onlineTrackMetadata[src.uri] = candidate;
+              setState(() {
+                _playlist.add(src);
+              });
+              _player.addAudioSource(src);
+              _logs.insert(
+                  0, '[stream] Lookahead loaded from cache: ${candidate.title}');
+            }
+            return;
           } else {
-            _logs.insert(
-              0,
-              '[stream] Lookahead could not resolve: ${firstTrack.title}',
+            final detail = await StreamingService.resolveStreamDetailed(
+              candidate.videoId,
+              interactive: false,
+              cancelToken: cancelToken,
             );
+            if (!mounted ||
+                _playbackSessionId != session ||
+                cancelToken?.isCancelled == true) {
+              return;
+            }
+            if (detail != null) {
+              final src = await _materializeSource(Uri.parse(detail.url));
+              if (src != null &&
+                  mounted &&
+                  _playbackSessionId == session &&
+                  cancelToken?.isCancelled != true) {
+                final alreadyIn = _playlist.any((s) =>
+                    _onlineTrackMetadata[s.uri]?.videoId == candidate.videoId);
+                if (!alreadyIn) {
+                  _onlineTrackMetadata[src.uri] = candidate;
+                  _resolvedStreamInfo[src.uri] = detail;
+                  _registerCachedStreamMeta(src, candidate,
+                      streamUrl: detail.url);
+                  setState(() {
+                    _playlist.add(src);
+                  });
+                  _player.addAudioSource(src);
+                  _logs.insert(
+                      0, '[stream] Lookahead preloaded (${detail.sourceProvider}): ${candidate.title}');
+                }
+                return;
+              }
+            } else {
+              _logs.insert(
+                0,
+                '[stream] Lookahead could not resolve: ${candidate.title}',
+              );
+            }
           }
         }
-      }
-    } catch (e) {
-      if (!mounted || _playbackSessionId != session) return;
-      _logs.insert(
-          0, '[stream] Lookahead resolve error for ${firstTrack.title}: $e');
-      if (e is SocketException || e is HandshakeException || e is TimeoutException) {
-        isNetworkDown = true;
+      } catch (e) {
+        if (!mounted ||
+            _playbackSessionId != session ||
+            cancelToken?.isCancelled == true) {
+          return;
+        }
+        _logs.insert(
+            0, '[stream] Lookahead resolve error for ${candidate.title}: $e');
+        if (e is SocketException ||
+            e is HandshakeException ||
+            e is TimeoutException) {
+          isNetworkDown = true;
+          break;
+        }
       }
     }
 
     if (isNetworkDown) {
-      // If the immediate lookahead failed due to network being down/offline, stop hammering remaining tracks
       _showOfflineSnackBar();
-      return;
-    }
-
-    // 2. Progressively resolve remaining tracks in background
-    if (tracks.length > 1) {
-      final remaining = tracks.sublist(1);
-      for (final track in remaining) {
-        if (!mounted || _playbackSessionId != session) break;
-        try {
-          if (_isLocalTrack(track)) {
-            final src = _localSourceFromTrack(track);
-            if (src != null) {
-              final alreadyIn =
-                  _playlist.any((s) => _sourceMatchesTrack(s, track));
-              if (!alreadyIn) {
-                setState(() {
-                  _playlist.add(src);
-                });
-                _player.addAudioSource(src);
-              }
-            }
-          } else {
-            final cachedRem =
-                CachedStreamService.instance.getCachedItem(track.videoId);
-            if (cachedRem != null && File(cachedRem.filePath).existsSync()) {
-              if (!mounted || _playbackSessionId != session) break;
-              final src = AudioSource.uri(File(cachedRem.filePath).uri);
-              final alreadyIn = _playlist.any((s) =>
-                  _onlineTrackMetadata[s.uri]?.videoId == track.videoId);
-              if (!alreadyIn) {
-                _onlineTrackMetadata[src.uri] = track;
-                setState(() {
-                  _playlist.add(src);
-                });
-                _player.addAudioSource(src);
-              }
-            } else {
-              final url = await StreamingService.resolveStreamUrl(track.videoId);
-              if (!mounted || _playbackSessionId != session) break;
-              if (url != null) {
-                final src = await _materializeSource(Uri.parse(url));
-                if (src != null && mounted && _playbackSessionId == session) {
-                  final alreadyIn = _playlist.any((s) =>
-                      _onlineTrackMetadata[s.uri]?.videoId == track.videoId);
-                  if (!alreadyIn) {
-                    _onlineTrackMetadata[src.uri] = track;
-                    _registerCachedStreamMeta(src, track, streamUrl: url);
-                    setState(() {
-                      _playlist.add(src);
-                    });
-                    _player.addAudioSource(src);
-                  }
-                }
-              } else {
-                _logs.insert(
-                  0,
-                  '[stream] Background lookahead skipped: ${track.title}',
-                );
-              }
-            }
-          }
-        } catch (e) {
-          if (e is SocketException || e is HandshakeException || e is TimeoutException) {
-            _showOfflineSnackBar();
-            break;
-          }
-        }
-      }
     }
   }
 
@@ -2939,6 +3127,12 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
     _isFtpDownloading = false;
     if (tracks.isEmpty) return;
 
+    _lastLoggedStreamError = '';
+    _retriedStreamVideoIds.clear();
+    _lookaheadDebounceTimer?.cancel();
+    _lookaheadCancelToken?.cancel();
+    _activeQueueJumpCancelToken?.cancel();
+    _queueJumpGeneration++;
     _playbackSessionId++;
     final session = _playbackSessionId;
 
@@ -2956,6 +3150,7 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
     }
     final tappedTrack = tracks[initialIndex];
     final AudioSource firstSource;
+    _resolvedStreamInfo.clear();
 
     if (_isLocalTrack(tappedTrack)) {
       final src = _localSourceFromTrack(tappedTrack);
@@ -2969,9 +3164,13 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
     } else {
       _logs.insert(0,
           '[stream] Resolving ${tracks.length} tracks (starting at #${initialIndex + 1})...');
+      // Populate UI queue immediately for reactive feedback while worker resolves
       setState(() {
-        _isLoading = true; // Start loading
+        _currentUiQueue.clear();
+        _currentUiQueue.addAll(tracks);
+        _isLoading = true;
       });
+      unawaited(StreamingService.warmUpFallbackIfNeeded());
 
       // Check if the tapped track is already cached offline on disk
       final cached =
@@ -2984,14 +3183,24 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
         _onlineTrackMetadata[firstSource.uri] = tappedTrack;
       } else {
         // Resolve online stream
-        final detail =
-            await StreamingService.resolveStreamDetailed(tappedTrack.videoId);
+        final detail = await StreamingService.resolveStreamDetailed(
+          tappedTrack.videoId,
+          interactive: true,
+        );
         if (!mounted || _playbackSessionId != session) return;
         if (detail == null) {
-          _logs.insert(0, '[stream] Failed to resolve: ${tappedTrack.title}');
+          final diag = StreamingService.lastDiagnosticMessage;
+          _logs.insert(
+            0,
+            diag != null
+                ? '[stream] Failed to resolve ${tappedTrack.title}: $diag'
+                : '[stream] Failed to resolve: ${tappedTrack.title}',
+          );
+          _logUpdateCounter.value++;
           _showOfflineSnackBar(
               message:
-                  'Unable to stream "${tappedTrack.title}". Please check your internet connection.');
+                  'Unable to stream "${tappedTrack.title}". All stream sources failed. Check your connection and try again.',
+              important: true);
           setState(() {
             _isLoading = false; // Stop loading on failure
           });
@@ -3002,7 +3211,7 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
         _logs.insert(
           0,
           detail.isFallback
-              ? '[stream] Fallback stream: ${detail.bitrateKbps.toStringAsFixed(0)}k MP3 (${tappedTrack.title})'
+              ? '[stream] ${detail.sourceProvider} fallback: ${detail.bitrateKbps.toStringAsFixed(0)}k ${detail.container.toUpperCase()} (remoteCached=${detail.isRemoteCached}) (${tappedTrack.title})'
               : '[stream] Direct stream: Tag ${detail.itag ?? 0} • ${detail.audioCodec} • ${detail.bitrateKbps.toStringAsFixed(1)} kbps (${tappedTrack.title})',
         );
 
@@ -3010,6 +3219,11 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
         if (!mounted || _playbackSessionId != session) return;
         if (materialized == null) {
           _logs.insert(0, '[stream] Failed to materialize: ${tappedTrack.title}');
+          _showOfflineSnackBar(
+            message:
+                'Unable to play "${tappedTrack.title}". All stream sources failed. Check your connection and try again.',
+            important: true,
+          );
           setState(() {
             _isLoading = false; // Stop loading on failure
           });
@@ -3018,20 +3232,19 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
 
         firstSource = materialized;
         _onlineTrackMetadata[firstSource.uri] = tappedTrack;
+        _resolvedStreamInfo[firstSource.uri] = detail;
         _registerCachedStreamMeta(firstSource, tappedTrack, streamUrl: firstUrl);
       }
     }
 
     if (!mounted || _playbackSessionId != session) return;
 
-    // Populate UI queue immediately
+    // Ensure UI queue matches (for local tracks path too) and update playlist
     setState(() {
-      _currentUiQueue.clear();
-      _currentUiQueue.addAll(tracks);
-    });
-
-    // Populate playlist with initial source
-    setState(() {
+      if (_currentUiQueue.isEmpty || _currentUiQueue.length != tracks.length) {
+        _currentUiQueue.clear();
+        _currentUiQueue.addAll(tracks);
+      }
       _playlist
         ..clear()
         ..add(firstSource);
@@ -3055,16 +3268,26 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
     if (tracks.length == 1 && !_isLocalTrack(tappedTrack)) {
       _fetchAndAppendUpNext(tappedTrack.videoId, sessionId: session);
     } else if (tracks.length > 1) {
-      // Multiple tracks provided: resolve remaining tracks with lookahead priority
+      // Multiple tracks provided: surf-debounced +1 preload (immediate if local/cached)
       final remainingTracks = [
         for (int i = 0; i < tracks.length; i++)
           if (i != initialIndex) tracks[i],
       ];
-      _resolveLookaheadAndAppend(remainingTracks, sessionId: session);
+      _scheduleLookahead(
+        (token) => _resolveLookaheadAndAppend(
+          remainingTracks,
+          sessionId: session,
+          cancelToken: token,
+        ),
+        immediate: _isTrackLocallyReady(remainingTracks.first),
+      );
     }
   }
 
-  bool _isSwitchingQueueTrack = false;
+  int _queueJumpGeneration = 0;
+  StreamCancelToken? _activeQueueJumpCancelToken;
+  Timer? _lookaheadDebounceTimer;
+  StreamCancelToken? _lookaheadCancelToken;
 
   /// Skips to the next queue track. If background lookahead has not yet added
   /// it to the engine playlist, resolves it with priority instead of letting
@@ -3083,35 +3306,44 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
     }
   }
 
-  /// Prioritizes resolving and playing a track from the _currentUiQueue.
+  /// Prioritizes resolving and playing a track from the _currentUiQueue
+  /// using latest-tap-wins cancellation so random queue clicks never stall or
+  /// disturb other tracks.
   Future<void> _playQueueIndex(int queueIndex) async {
     _isFtpDownloading = false;
-    if (_isSwitchingQueueTrack) return;
     if (queueIndex < 0 || queueIndex >= _currentUiQueue.length) return;
 
-    _isSwitchingQueueTrack = true;
+    _activeQueueJumpCancelToken?.cancel();
+    _lookaheadDebounceTimer?.cancel();
+    _lookaheadCancelToken?.cancel();
+
+    final jumpGen = ++_queueJumpGeneration;
+    final cancelToken = StreamCancelToken();
+    _activeQueueJumpCancelToken = cancelToken;
+
+    _lastLoggedStreamError = '';
+    _retriedStreamVideoIds.clear();
     final session = _playbackSessionId;
     try {
       final targetTrack = _currentUiQueue[queueIndex];
       _logs.insert(0, '[queue] Prioritizing: ${targetTrack.title}');
 
-      // If it's already in the playlist, just jump to it
-      // We assume the playlist order roughly matches the queue order of resolved tracks
+      // If it's already in the playlist, just jump to it without rebuilding
       final existingIndex =
           _playlist.indexWhere((src) => _sourceMatchesTrack(src, targetTrack));
 
       if (existingIndex != -1) {
-        // Track is already resolved and in the playlist. Jump without rebuilding
-        // the engine playlist so a preloaded decoder can start instantly.
         _player.seekTo(Duration.zero, index: existingIndex);
         _player.play();
       } else {
-        // It's unresolved in playlist. Check if it's local or cached offline on disk first.
         bool resolved = false;
         try {
           if (_isLocalTrack(targetTrack)) {
             final src = _localSourceFromTrack(targetTrack);
-            if (src != null && mounted && _playbackSessionId == session) {
+            if (src != null &&
+                mounted &&
+                _playbackSessionId == session &&
+                _queueJumpGeneration == jumpGen) {
               setState(() {
                 _playlist.add(src);
               });
@@ -3128,7 +3360,9 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
                 CachedStreamService.instance.getCachedItem(targetTrack.videoId);
             if (cached != null && File(cached.filePath).existsSync()) {
               final src = AudioSource.uri(File(cached.filePath).uri);
-              if (mounted && _playbackSessionId == session) {
+              if (mounted &&
+                  _playbackSessionId == session &&
+                  _queueJumpGeneration == jumpGen) {
                 _onlineTrackMetadata[src.uri] = targetTrack;
                 setState(() {
                   _playlist.add(src);
@@ -3142,14 +3376,28 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
                 resolved = true;
               }
             } else {
-              final url =
-                  await StreamingService.resolveStreamUrl(targetTrack.videoId);
-              if (!mounted || _playbackSessionId != session) return;
-              if (url != null) {
-                final src = await _materializeSource(Uri.parse(url));
-                if (src != null && mounted && _playbackSessionId == session) {
+              final detail = await StreamingService.resolveStreamDetailed(
+                targetTrack.videoId,
+                interactive: true,
+                cancelToken: cancelToken,
+              );
+              if (!mounted ||
+                  _playbackSessionId != session ||
+                  _queueJumpGeneration != jumpGen ||
+                  cancelToken.isCancelled) {
+                return;
+              }
+              if (detail != null) {
+                final src = await _materializeSource(Uri.parse(detail.url));
+                if (src != null &&
+                    mounted &&
+                    _playbackSessionId == session &&
+                    _queueJumpGeneration == jumpGen &&
+                    !cancelToken.isCancelled) {
                   _onlineTrackMetadata[src.uri] = targetTrack;
-                  _registerCachedStreamMeta(src, targetTrack, streamUrl: url);
+                  _resolvedStreamInfo[src.uri] = detail;
+                  _registerCachedStreamMeta(src, targetTrack,
+                      streamUrl: detail.url);
 
                   setState(() {
                     _playlist.add(src);
@@ -3167,35 +3415,51 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
                 _logs.insert(0, '[queue] Skip: ${targetTrack.title} (no URL)');
                 _showOfflineSnackBar(
                     message:
-                        'Unable to stream "${targetTrack.title}". Trying next track...');
+                        'Unable to stream "${targetTrack.title}". All stream sources failed. Trying next track...',
+                    important: true);
               }
             }
           }
         } catch (e) {
-          _logs.insert(0, '[queue] Error resolving ${targetTrack.title}: $e');
-          _showOfflineSnackBar();
+          if (_queueJumpGeneration == jumpGen) {
+            _logs.insert(0, '[queue] Error resolving ${targetTrack.title}: $e');
+            _showOfflineSnackBar();
+          }
+        }
+
+        if (!mounted ||
+            _playbackSessionId != session ||
+            _queueJumpGeneration != jumpGen) {
+          return;
         }
 
         // If this track failed to resolve (e.g. broken / geo-blocked / offline), auto-skip to next track in queue
-        if (!resolved &&
-            queueIndex + 1 < _currentUiQueue.length &&
-            mounted &&
-            _playbackSessionId == session) {
-          _isSwitchingQueueTrack = false;
-          _playQueueIndex(queueIndex + 1);
+        if (!resolved && queueIndex + 1 < _currentUiQueue.length) {
+          unawaited(_playQueueIndex(queueIndex + 1));
           return;
         }
       }
 
-      // Lookahead window shift: resolve next track in queue if available
+      // Surf-debounced lookahead window shift: preload next track in queue
       if (queueIndex + 1 < _currentUiQueue.length &&
           mounted &&
-          _playbackSessionId == session) {
-        _ensureTrackInPlaylist(_currentUiQueue[queueIndex + 1],
-            sessionId: session);
+          _playbackSessionId == session &&
+          _queueJumpGeneration == jumpGen) {
+        final nextTrack = _currentUiQueue[queueIndex + 1];
+        _scheduleLookahead(
+          (token) => _ensureTrackInPlaylist(
+            nextTrack,
+            sessionId: session,
+            cancelToken: token,
+          ),
+          immediate: _isTrackLocallyReady(nextTrack),
+        );
       }
     } finally {
-      _isSwitchingQueueTrack = false;
+      if (_queueJumpGeneration == jumpGen &&
+          identical(_activeQueueJumpCancelToken, cancelToken)) {
+        _activeQueueJumpCancelToken = null;
+      }
     }
   }
 
@@ -3517,6 +3781,12 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
     _isFtpDownloading = false;
     if (tracks.isEmpty) return;
 
+    _lastLoggedStreamError = '';
+    _retriedStreamVideoIds.clear();
+    _lookaheadDebounceTimer?.cancel();
+    _lookaheadCancelToken?.cancel();
+    _activeQueueJumpCancelToken?.cancel();
+    _queueJumpGeneration++;
     _playbackSessionId++;
     final session = _playbackSessionId;
 
@@ -3536,6 +3806,10 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
           artist: t.artist,
           thumbnailUrl: t.thumbnailUrl,
           durationSeconds: t.durationSeconds,
+          album: t.album,
+          albumId: t.albumId,
+          albumArtist: t.albumArtist,
+          trackNumber: t.trackNumber,
         );
         _onlineTrackMetadata[src.uri] = trackInfo;
         uiQueue.add(trackInfo);
@@ -3551,6 +3825,10 @@ class _PlayerShellState extends State<PlayerShell> with WidgetsBindingObserver {
           artist: t.artist,
           thumbnailUrl: t.thumbnailUrl,
           durationSeconds: t.durationSeconds,
+          album: t.album,
+          albumId: t.albumId,
+          albumArtist: t.albumArtist,
+          trackNumber: t.trackNumber,
         ));
       }
     }
@@ -3967,10 +4245,16 @@ void _showNowPlayingScreen() {
                         : null))
                 : null;
 
+            final requestId = _metadataRequestId;
             return NowPlayingScreen(
+              onFindArtwork: currentSource != null && !_isArtworkFetchPending &&
+                      (meta.trackArtwork?.isEmpty ?? true)
+                  ? () => _findArtwork(context, currentSource, meta, requestId)
+                  : null,
               statusNotifier: _status,
               player: _player,
               albumArt: meta.trackArtwork,
+              album: meta.album,
               artist: meta.artist,
               artistId: currentArtistId ?? meta.artistId,
               getArtist: (index) {

@@ -1,6 +1,8 @@
 import 'dart:convert';
 import 'dart:io';
 
+import 'package:path/path.dart' as p;
+
 /// Represents an online audio stream cached locally to disk.
 class CachedStreamItem {
   final String videoId; // Video ID or unique online stream identifier
@@ -72,6 +74,14 @@ class CachedStreamItem {
 
   /// Check if the cached file actually exists on the filesystem.
   bool get exists => File(filePath).existsSync();
+
+  /// Relative to the audio so restored downloads keep their artwork even if
+  /// the app's documents directory moves. Cache scans only index top-level files.
+  File get artworkFile => File(p.join(
+        p.dirname(filePath),
+        'artwork',
+        '${p.basename(filePath)}.cover',
+      ));
 
   /// Formatted file size string (e.g. "4.2 MB" or "850 KB")
   String get formattedSize {

@@ -8,6 +8,7 @@ import '../database/preferences_store.dart';
 
 import '../models/cached_stream_item.dart';
 import '../streaming_service.dart';
+import 'track_artwork_service.dart';
 
 enum AlbumBatchState {
   idle,
@@ -83,6 +84,19 @@ class CachedStreamService {
   CachedStreamService._internal();
 
   static const String _storageKey = 'sautiplay_cached_streams_metadata_v1';
+  static const String _browserUserAgent =
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 '
+      '(KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36';
+
+  HttpClient? _sharedHttpClient;
+
+  HttpClient _getHttpClient() {
+    return _sharedHttpClient ??= (HttpClient()
+      ..connectionTimeout = const Duration(seconds: 20)
+      ..idleTimeout = const Duration(seconds: 30)
+      ..maxConnectionsPerHost = 4
+      ..autoUncompress = true);
+  }
 
   final ValueNotifier<List<CachedStreamItem>> cachedStreamsNotifier =
       ValueNotifier<List<CachedStreamItem>>([]);
@@ -225,10 +239,10 @@ class CachedStreamService {
         if (File(item.filePath).existsSync()) return item;
         final inDocs =
             File(p.join(downloadsDirectory.path, p.basename(item.filePath)));
-        if (inDocs.existsSync()) return item;
+        if (inDocs.existsSync()) return item.copyWith(filePath: inDocs.path);
         final inTemp =
             File(p.join(streamCacheDirectory.path, p.basename(item.filePath)));
-        if (inTemp.existsSync()) return item;
+        if (inTemp.existsSync()) return item.copyWith(filePath: inTemp.path);
       }
     }
     // Also check physical disk in case metadata was not yet refreshed
@@ -343,36 +357,66 @@ class CachedStreamService {
         '${targetDir.path}${Platform.pathSeparator}stream_${videoId}_temp_${DateTime.now().millisecondsSinceEpoch}.tmp',
       );
       String? downloadedContainer;
+      String? effectiveSavedUrl;
 
-      // 1. Primary: Fast direct chunked download via YoutubeExplode
       final isYoutubeId = !videoId.contains('/') &&
           !videoId.contains(r'\') &&
           !videoId.startsWith('http');
-      if (isYoutubeId) {
+      final lowerStreamUrl = streamUrl.toLowerCase();
+      final isFallbackUrl = lowerStreamUrl.contains('savetube') ||
+          lowerStreamUrl.contains('.mp3');
+
+      // Step 1 (Default): Direct chunked download via youtube_explode_dart
+      bool directAttemptedAndFailed = false;
+      if (isYoutubeId &&
+          !isFallbackUrl &&
+          !StreamingService.isDirectCircuitOpen) {
         downloadedContainer = await StreamingService.downloadAudioStreamToFile(
           videoId: videoId,
           targetFile: tempFile,
         );
+        if (downloadedContainer == null) {
+          directAttemptedAndFailed = true;
+          if (tempFile.existsSync()) {
+            try {
+              tempFile.deleteSync();
+            } catch (_) {}
+          }
+        } else {
+          effectiveSavedUrl = streamUrl;
+        }
       }
 
-      // 2. Fallback: Download via HttpClient if direct chunked download failed or not a YouTube ID
-      if (downloadedContainer == null) {
-        String effectiveUrl = streamUrl;
-        if (effectiveUrl.isEmpty && isYoutubeId) {
-          effectiveUrl = await StreamingService.resolveStreamUrl(videoId) ?? '';
+      // Step 2: Try pre-resolved streamUrl (if provided) via pooled HttpClient
+      String? failedPreResolvedUrl;
+      if (downloadedContainer == null && streamUrl.isNotEmpty) {
+        final dl = await _downloadViaHttpClient(streamUrl, tempFile);
+        if (dl.ok) {
+          downloadedContainer = _inferContainer(dl.container, null, streamUrl);
+          effectiveSavedUrl = streamUrl;
+        } else {
+          failedPreResolvedUrl = streamUrl;
         }
-        if (effectiveUrl.isNotEmpty) {
-          final clientSuccess =
-              await _downloadViaHttpClient(effectiveUrl, tempFile);
-          if (clientSuccess) {
-            final lower = effectiveUrl.toLowerCase();
-            if (lower.contains('m4a') || lower.contains('mp4')) {
-              downloadedContainer = 'm4a';
-            } else if (lower.contains('mp3')) {
-              downloadedContainer = 'mp3';
-            } else {
-              downloadedContainer = 'webm';
-            }
+      }
+
+      // Step 3 (Guaranteed SaveTube Fallback): Resolve fresh fallback URL and download
+      if (downloadedContainer == null && isYoutubeId) {
+        if (failedPreResolvedUrl != null) {
+          StreamingService.evictFromCache(videoId);
+        }
+        final detail = await StreamingService.resolveStreamDetailed(
+          videoId,
+          forceFallback:
+              directAttemptedAndFailed || failedPreResolvedUrl != null,
+          interactive: isUserDownload,
+        );
+        final fallbackUrl = detail?.url ?? '';
+        if (fallbackUrl.isNotEmpty && fallbackUrl != failedPreResolvedUrl) {
+          final dl = await _downloadViaHttpClient(fallbackUrl, tempFile);
+          if (dl.ok) {
+            downloadedContainer =
+                _inferContainer(dl.container, detail?.container, fallbackUrl);
+            effectiveSavedUrl = fallbackUrl;
           }
         }
       }
@@ -397,7 +441,7 @@ class CachedStreamService {
           thumbnailUrl: thumbnailUrl,
           durationSeconds: durationSeconds,
           filePath: targetFile.path,
-          streamUrl: streamUrl,
+          streamUrl: effectiveSavedUrl ?? streamUrl,
           fileSizeBytes: targetFile.lengthSync(),
           isUserDownload: isUserDownload,
           album: album,
@@ -420,24 +464,102 @@ class CachedStreamService {
     }
   }
 
-  Future<bool> _downloadViaHttpClient(String url, File tempFile) async {
-    final client = HttpClient()..connectionTimeout = const Duration(seconds: 20);
+  String _inferContainer(
+    String? dlContainer,
+    String? resolvedContainer,
+    String url,
+  ) {
+    if (dlContainer != null && dlContainer.isNotEmpty) {
+      return dlContainer;
+    }
+    if (resolvedContainer != null && resolvedContainer.isNotEmpty) {
+      return resolvedContainer == 'mp4' ? 'm4a' : resolvedContainer;
+    }
+    final lower = url.toLowerCase();
+    if (lower.contains('m4a') || lower.contains('mp4')) return 'm4a';
+    if (lower.contains('mp3')) return 'mp3';
+    return 'webm';
+  }
+
+  Future<({bool ok, String? container})> _downloadViaHttpClient(
+    String url,
+    File tempFile,
+  ) async {
+    if (tempFile.existsSync()) {
+      try {
+        tempFile.deleteSync();
+      } catch (_) {}
+    }
     try {
-      final req = await client.getUrl(Uri.parse(url));
-      final res = await req.close();
-      if (res.statusCode == 200 || res.statusCode == 206) {
-        final sink = tempFile.openWrite();
-        await res.pipe(sink);
-        await sink.flush();
-        await sink.close();
-        return tempFile.existsSync() && tempFile.lengthSync() > 1024;
+      final client = _getHttpClient();
+      final req = await client
+          .getUrl(Uri.parse(url))
+          .timeout(const Duration(seconds: 20));
+      final lowerUrl = url.toLowerCase();
+      String userAgent = _browserUserAgent;
+      if (lowerUrl.contains('googlevideo.com') ||
+          lowerUrl.contains('youtube.com')) {
+        if (lowerUrl.contains('c=visionos') ||
+            lowerUrl.contains('/c/visionos/')) {
+          userAgent =
+              'Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15';
+        } else if (lowerUrl.contains('c=android_vr') ||
+            lowerUrl.contains('c=android') ||
+            lowerUrl.contains('/c/android')) {
+          userAgent =
+              'com.google.android.youtube/1.56.21 (Linux; U; Android 12; Quest 3) gzip';
+        } else if (lowerUrl.contains('c=ios') || lowerUrl.contains('/c/ios/')) {
+          userAgent =
+              'com.google.ios.youtube/20.10.4 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)';
+        } else if (lowerUrl.contains('c=tvhtml5')) {
+          userAgent =
+              'Mozilla/5.0 (ChromiumStylePlatform) Cobalt/Version,gzip(gfe)';
+          req.headers.set('Origin', 'https://www.youtube.com');
+        }
       }
-      return false;
+      req.headers.set(HttpHeaders.userAgentHeader, userAgent);
+      req.headers.set(HttpHeaders.acceptHeader, '*/*');
+
+      final res = await req.close().timeout(const Duration(seconds: 25));
+      if (res.statusCode != 200 && res.statusCode != 206) {
+        await res.drain<void>().timeout(const Duration(seconds: 5));
+        return (ok: false, container: null);
+      }
+
+      final contentType =
+          (res.headers.value(HttpHeaders.contentTypeHeader) ?? '').toLowerCase();
+      if (contentType.contains('text/html') ||
+          contentType.contains('application/json')) {
+        await res.drain<void>().timeout(const Duration(seconds: 5));
+        debugPrint(
+            '[CachedStreamService] Rejected non-audio Content-Type ($contentType) from $url');
+        return (ok: false, container: null);
+      }
+
+      String? inferredContainer;
+      if (contentType.contains('audio/mpeg') ||
+          contentType.contains('audio/mp3')) {
+        inferredContainer = 'mp3';
+      } else if (contentType.contains('audio/mp4') ||
+          contentType.contains('audio/aac') ||
+          contentType.contains('mp4')) {
+        inferredContainer = 'm4a';
+      } else if (contentType.contains('audio/webm') ||
+          contentType.contains('audio/ogg') ||
+          contentType.contains('webm')) {
+        inferredContainer = 'webm';
+      }
+
+      final sink = tempFile.openWrite();
+      await res.pipe(sink);
+      await sink.flush();
+      await sink.close();
+      final valid = tempFile.existsSync() && tempFile.lengthSync() > 1024;
+      return (ok: valid, container: inferredContainer);
     } catch (e) {
       debugPrint('[CachedStreamService] HttpClient download error: $e');
-      return false;
+      return (ok: false, container: null);
     } finally {
-      client.close(force: true);
       if (!tempFile.existsSync() || tempFile.lengthSync() <= 1024) {
         try {
           if (tempFile.existsSync()) tempFile.deleteSync();
@@ -588,6 +710,8 @@ class CachedStreamService {
 
       final fileName = p.basename(filePath).toLowerCase();
       final current = List<CachedStreamItem>.from(cachedStreamsNotifier.value);
+      final previous =
+          current.where((item) => item.videoId == videoId).firstOrNull;
       current.removeWhere((item) =>
           item.videoId == videoId ||
           item.filePath == filePath ||
@@ -600,17 +724,19 @@ class CachedStreamService {
         videoId: videoId,
         title: title.isNotEmpty ? title : 'Stream $videoId',
         artist: artist.isNotEmpty ? artist : 'Online Stream',
-        thumbnailUrl: thumbnailUrl,
-        durationSeconds: durationSeconds ?? 0,
+        thumbnailUrl: thumbnailUrl == videoId || (thumbnailUrl?.isEmpty ?? true)
+            ? previous?.thumbnailUrl
+            : thumbnailUrl,
+        durationSeconds: durationSeconds ?? previous?.durationSeconds ?? 0,
         filePath: filePath,
         streamUrl: streamUrl,
         fileSizeBytes: actualSize,
         cachedAt: DateTime.now(),
         isUserDownload: isDownload,
-        album: album,
-        albumId: albumId,
-        albumArtist: albumArtist,
-        trackNumber: trackNumber,
+        album: album ?? previous?.album,
+        albumId: albumId ?? previous?.albumId,
+        albumArtist: albumArtist ?? previous?.albumArtist,
+        trackNumber: trackNumber ?? previous?.trackNumber,
       );
 
       current.insert(0, newItem);
@@ -618,9 +744,37 @@ class CachedStreamService {
       cachedStreamsNotifier.value = List.unmodifiable(current);
       _updateTotalSize(current);
       await _persist(current);
+
+      await loadArtwork(newItem, previous: previous);
     } catch (e) {
       debugPrint('[CachedStreamService] Error registering cached stream: $e');
     }
+  }
+
+  /// Keep the working URL in the index when playback repairs a legacy download.
+  Future<TrackCover?> loadArtwork(CachedStreamItem item, {
+    String? thumbnailUrl,
+    CachedStreamItem? previous,
+  }) async {
+    final hadFile = item.artworkFile.existsSync();
+    final cover = await TrackArtworkService.instance.loadStream(
+      item.videoId,
+      thumbnailUrl ?? item.thumbnailUrl,
+      cached: item,
+      previous: previous,
+    );
+    if (cover == null || (hadFile && cover.url == item.thumbnailUrl)) {
+      return cover;
+    }
+    // A removal or a new registration may have occurred during the download.
+    final latest = List<CachedStreamItem>.of(cachedStreamsNotifier.value);
+    final index = latest.indexOf(item);
+    if (index >= 0) {
+      latest[index] = item.copyWith(thumbnailUrl: cover.url);
+      cachedStreamsNotifier.value = List.unmodifiable(latest);
+      if (cover.url != item.thumbnailUrl) await _persist(latest);
+    }
+    return cover;
   }
 
   /// Downloads all tracks in an album sequentially and stores full album metadata.
@@ -836,6 +990,15 @@ class CachedStreamService {
       }
 
       final fileName = p.basename(filePath).toLowerCase();
+      for (final item in cachedStreamsNotifier.value) {
+        if (item.filePath == filePath && item.artworkFile.existsSync()) {
+          try {
+            item.artworkFile.deleteSync();
+          } on FileSystemException catch (e) {
+            debugPrint('[CachedStreamService] Unable to delete cover: $e');
+          }
+        }
+      }
       final current = List<CachedStreamItem>.from(cachedStreamsNotifier.value)
         ..removeWhere((item) =>
             item.filePath == filePath ||

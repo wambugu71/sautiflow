@@ -44,5 +44,8 @@ int getExceptionCost(Exception e) {
   if (e is VideoUnplayableException) {
     return 5;
   }
+  if (e.toString().contains('returned 403')) {
+    return 5;
+  }
   return 1;
 }

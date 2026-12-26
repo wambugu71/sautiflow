@@ -60,6 +60,11 @@ if(WIN32)
     set(GLEW_SHARED_LIBRARY_RELEASE "${GLEW_ROOT}/lib/Release/x64/glew32.lib" CACHE FILEPATH "" FORCE)
 endif()
 
+if(ANDROID AND NOT CMAKE_BUILD_TYPE STREQUAL "Debug")
+    add_compile_options(-g0)
+    add_link_options(-Wl,--strip-debug)
+endif()
+
 if(NOT TARGET projectM)
     set(ENABLE_INSTALL OFF CACHE BOOL "" FORCE)
     set(ENABLE_PLAYLIST OFF CACHE BOOL "" FORCE)

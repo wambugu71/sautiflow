@@ -1156,6 +1156,20 @@ void FFmpegStreamSource::demux_and_decode_thread_func() {
     bool isYouTube = isNetwork &&
                      (m_url.find("googlevideo.com") != std::string::npos ||
                       m_url.find("youtube.com") != std::string::npos);
+    bool isStaticMediaFile = false;
+    if (isNetwork && !isYouTube) {
+        std::string lowerUrl = m_url;
+        for (auto& c : lowerUrl) c = static_cast<char>(::tolower(static_cast<unsigned char>(c)));
+        isStaticMediaFile =
+            lowerUrl.find(".mp3") != std::string::npos ||
+            lowerUrl.find(".m4a") != std::string::npos ||
+            lowerUrl.find(".aac") != std::string::npos ||
+            lowerUrl.find(".webm") != std::string::npos ||
+            lowerUrl.find(".opus") != std::string::npos ||
+            lowerUrl.find(".flac") != std::string::npos ||
+            lowerUrl.find(".ogg") != std::string::npos ||
+            lowerUrl.find("savetube.vip") != std::string::npos;
+    }
     AVDictionary* opts = nullptr;
     std::string ytUserAgent;
     std::string ytHeaders;
@@ -1183,15 +1197,19 @@ void FFmpegStreamSource::demux_and_decode_thread_func() {
                 av_dict_set(&opts, "headers", ytHeaders.c_str(), 0);
             }
         } else {
-            av_dict_set(&opts, "user_agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) MiniAudioDart/1.0 SautiFlow/1.0", 0);
-            av_dict_set(&opts, "icy", "1", 0); // Enable Shoutcast/Icecast in-band metadata for non-YouTube radio streams
+            av_dict_set(&opts, "user_agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36", 0);
+            av_dict_set(&opts, "multiple_requests", "1", 0);
+            if (!isStaticMediaFile) {
+                av_dict_set(&opts, "icy", "1", 0); // Enable Shoutcast/Icecast in-band metadata for radio streams only
+            }
         }
         av_dict_set(&opts, "reconnect", "1", 0);
         av_dict_set(&opts, "reconnect_streamed", "1", 0);
+        av_dict_set(&opts, "reconnect_on_network_error", "1", 0);
         av_dict_set(&opts, "reconnect_delay_max", "5", 0);
         av_dict_set(&opts, "timeout", "10000000", 0);      // 10s socket timeout
         av_dict_set(&opts, "rw_timeout", "10000000", 0);   // 10s read/write timeout
-        av_dict_set(&opts, "probesize", isHlsOrDash ? "262144" : "32768", 0);
+        av_dict_set(&opts, "probesize", isHlsOrDash ? "262144" : (isStaticMediaFile ? "131072" : "32768"), 0);
         av_dict_set(&opts, "max_analyze_duration", isHlsOrDash ? "2000000" : "500000", 0);
 #ifdef __ANDROID__
         // Android mbedTLS builds lack a default /etc/ssl CA bundle path.

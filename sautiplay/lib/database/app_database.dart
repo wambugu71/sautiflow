@@ -69,46 +69,46 @@ class AppDatabase extends _$AppDatabase {
         onUpgrade: (Migrator m, int from, int to) async {
           if (from < 2) {
             await m.createTable(localTrackEntries);
-            await m.createIndex(idxLocalTracksTitle);
-            await m.createIndex(idxLocalTracksArtist);
-            await m.createIndex(idxLocalTracksAlbum);
-            await m.createIndex(idxLocalTracksModified);
-            await m.createIndex(idxLocalTracksSize);
-            await m.createIndex(idxLocalTracksExt);
-            await m.createIndex(idxLocalTracksRealPath);
+            await _createIndexIfNotExists(m, idxLocalTracksTitle);
+            await _createIndexIfNotExists(m, idxLocalTracksArtist);
+            await _createIndexIfNotExists(m, idxLocalTracksAlbum);
+            await _createIndexIfNotExists(m, idxLocalTracksModified);
+            await _createIndexIfNotExists(m, idxLocalTracksSize);
+            await _createIndexIfNotExists(m, idxLocalTracksExt);
+            await _createIndexIfNotExists(m, idxLocalTracksRealPath);
           }
           if (from < 3) {
-            await m.addColumn(localTrackEntries, localTrackEntries.albumArtist);
-            await m.addColumn(localTrackEntries, localTrackEntries.discNumber);
-            await m.addColumn(localTrackEntries, localTrackEntries.composer);
-            await m.addColumn(localTrackEntries, localTrackEntries.bpm);
-            await m.addColumn(localTrackEntries, localTrackEntries.musicalKey);
-            await m.addColumn(localTrackEntries, localTrackEntries.camelotKey);
-            await m.addColumn(localTrackEntries, localTrackEntries.replayGainDb);
-            await m.addColumn(localTrackEntries, localTrackEntries.durationMs);
-            await m.addColumn(localTrackEntries, localTrackEntries.sampleRate);
-            await m.addColumn(localTrackEntries, localTrackEntries.bitDepth);
-            await m.addColumn(localTrackEntries, localTrackEntries.playCount);
-            await m.addColumn(localTrackEntries, localTrackEntries.rating);
-            await m.addColumn(localTrackEntries, localTrackEntries.lastPlayedAtMs);
-            await m.addColumn(localTrackEntries, localTrackEntries.tagsUpdatedAtMs);
+            await _addColumnIfNotExists(m, localTrackEntries, localTrackEntries.albumArtist);
+            await _addColumnIfNotExists(m, localTrackEntries, localTrackEntries.discNumber);
+            await _addColumnIfNotExists(m, localTrackEntries, localTrackEntries.composer);
+            await _addColumnIfNotExists(m, localTrackEntries, localTrackEntries.bpm);
+            await _addColumnIfNotExists(m, localTrackEntries, localTrackEntries.musicalKey);
+            await _addColumnIfNotExists(m, localTrackEntries, localTrackEntries.camelotKey);
+            await _addColumnIfNotExists(m, localTrackEntries, localTrackEntries.replayGainDb);
+            await _addColumnIfNotExists(m, localTrackEntries, localTrackEntries.durationMs);
+            await _addColumnIfNotExists(m, localTrackEntries, localTrackEntries.sampleRate);
+            await _addColumnIfNotExists(m, localTrackEntries, localTrackEntries.bitDepth);
+            await _addColumnIfNotExists(m, localTrackEntries, localTrackEntries.playCount);
+            await _addColumnIfNotExists(m, localTrackEntries, localTrackEntries.rating);
+            await _addColumnIfNotExists(m, localTrackEntries, localTrackEntries.lastPlayedAtMs);
+            await _addColumnIfNotExists(m, localTrackEntries, localTrackEntries.tagsUpdatedAtMs);
 
-            await m.createIndex(idxLocalTracksGenre);
-            await m.createIndex(idxLocalTracksBpm);
-            await m.createIndex(idxLocalTracksCamelot);
-            await m.createIndex(idxLocalTracksYear);
+            await _createIndexIfNotExists(m, idxLocalTracksGenre);
+            await _createIndexIfNotExists(m, idxLocalTracksBpm);
+            await _createIndexIfNotExists(m, idxLocalTracksCamelot);
+            await _createIndexIfNotExists(m, idxLocalTracksYear);
 
             await m.createTable(playlistEntries);
-            await m.createIndex(idxPlaylistsPinnedUpdated);
+            await _createIndexIfNotExists(m, idxPlaylistsPinnedUpdated);
             await m.createTable(playlistItemEntries);
-            await m.createIndex(idxPlaylistItemsOrder);
-            await m.createIndex(idxPlaylistItemsTrack);
+            await _createIndexIfNotExists(m, idxPlaylistItemsOrder);
+            await _createIndexIfNotExists(m, idxPlaylistItemsTrack);
             await m.createTable(tagEditHistoryEntries);
-            await m.createIndex(idxTagHistoryPath);
+            await _createIndexIfNotExists(m, idxTagHistoryPath);
           }
           if (from < 4) {
             await m.createTable(artworkPaletteEntries);
-            await m.createIndex(idxArtworkPalettesAccessed);
+            await _createIndexIfNotExists(m, idxArtworkPalettesAccessed);
           }
         },
         beforeOpen: (details) async {
@@ -117,6 +117,32 @@ class AppDatabase extends _$AppDatabase {
           await customStatement('PRAGMA synchronous = NORMAL');
         },
       );
+
+  static Future<void> _createIndexIfNotExists(
+    Migrator migrator,
+    Index index,
+  ) async {
+    for (final statement in index.createStatementsByDialect.values) {
+      await migrator.database.customStatement(
+        statement.replaceFirst('CREATE INDEX ', 'CREATE INDEX IF NOT EXISTS '),
+      );
+    }
+  }
+
+  static Future<void> _addColumnIfNotExists(
+    Migrator migrator,
+    TableInfo table,
+    GeneratedColumn<Object> column,
+  ) async {
+    final columns = await migrator.database
+        .customSelect('PRAGMA table_info("${table.actualTableName}")')
+        .get();
+    final exists =
+        columns.any((row) => row.read<String>('name') == column.name);
+    if (!exists) {
+      await migrator.addColumn(table, column);
+    }
+  }
 
   static QueryExecutor _openConnection() {
     return driftDatabase(name: 'sautiplay_db');
